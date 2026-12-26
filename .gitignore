@@ -1,0 +1,6 @@
+build/
+*.deb
+*.ipa
+*.o
+.DS_Store
+token*

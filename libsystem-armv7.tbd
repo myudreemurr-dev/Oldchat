@@ -1,0 +1,9 @@
+--- !tapi-tbd-v2
+archs:           [ armv7 ]
+platform:        ios
+install-name:    /usr/lib/libSystem.B.dylib
+current-version: 1
+exports:
+  - archs:           [ armv7 ]
+    symbols:         [ _memcpy, _memmove, _memset, _memcmp ]
+...

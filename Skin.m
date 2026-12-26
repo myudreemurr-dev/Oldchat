@@ -1,0 +1,227 @@
+#import "Skin.h"
+#include "third_party/libwebp/src/webp/decode.h"
+
+static UIColor *rgb(int r, int g, int b) {
+    return [UIColor colorWithRed:r / 255.0 green:g / 255.0 blue:b / 255.0 alpha:1];
+}
+
+/* Glossy vertical gradient: light top half, sharp break in the middle. */
+static void gloss(CGContextRef c, CGRect r, UIColor *top, UIColor *mid1, UIColor *mid2, UIColor *bottom) {
+    CGColorSpaceRef space = CGColorSpaceCreateDeviceRGB();
+    NSArray *colors = @[(id)top.CGColor, (id)mid1.CGColor, (id)mid2.CGColor, (id)bottom.CGColor];
+    CGFloat stops[] = {0, 0.5f, 0.5f, 1};
+    CGGradientRef g = CGGradientCreateWithColors(space, (__bridge CFArrayRef)colors, stops);
+    CGContextDrawLinearGradient(c, g, r.origin, CGPointMake(r.origin.x, r.origin.y + r.size.height), 0);
+    CGGradientRelease(g);
+    CGColorSpaceRelease(space);
+}
+
+static UIImage *draw(CGSize size, void (^block)(CGContextRef)) {
+    UIGraphicsBeginImageContextWithOptions(size, NO, 0);
+    block(UIGraphicsGetCurrentContext());
+    UIImage *image = UIGraphicsGetImageFromCurrentImageContext();
+    UIGraphicsEndImageContext();
+    return image;
+}
+
+static UIImage *stretch(UIImage *image, CGFloat left, CGFloat right) {
+    return [image resizableImageWithCapInsets:UIEdgeInsetsMake(0, left, 0, right)
+                                 resizingMode:UIImageResizingModeStretch];
+}
+
+static UIImage *bar(int height, UIColor *a, UIColor *b, UIColor *c, UIColor *d) {
+    return draw(CGSizeMake(8, height), ^(CGContextRef x) {
+        gloss(x, CGRectMake(0, 0, 8, height), a, b, c, d);
+        [[UIColor colorWithWhite:1 alpha:0.35] setFill];
+        UIRectFillUsingBlendMode(CGRectMake(0, 0, 8, 1), kCGBlendModeNormal);
+        [[UIColor colorWithWhite:0 alpha:0.45] setFill];
+        UIRectFillUsingBlendMode(CGRectMake(0, height - 1, 8, 1), kCGBlendModeNormal);
+    });
+}
+
+/* Rounded button; arrow = back button. */
+static UIImage *button(BOOL pressed, BOOL arrow) {
+    UIImage *image = draw(CGSizeMake(34, 30), ^(CGContextRef c) {
+        UIBezierPath *p;
+        if (arrow) {
+            p = [UIBezierPath bezierPath];
+            [p moveToPoint:CGPointMake(1, 15)];
+            [p addLineToPoint:CGPointMake(13, 1)];
+            [p addLineToPoint:CGPointMake(29, 1)];
+            [p addQuadCurveToPoint:CGPointMake(33, 5) controlPoint:CGPointMake(33, 1)];
+            [p addLineToPoint:CGPointMake(33, 25)];
+            [p addQuadCurveToPoint:CGPointMake(29, 29) controlPoint:CGPointMake(33, 29)];
+            [p addLineToPoint:CGPointMake(13, 29)];
+            [p closePath];
+        } else {
+            p = [UIBezierPath bezierPathWithRoundedRect:CGRectMake(1, 1, 32, 28) cornerRadius:5];
+        }
+        CGContextSaveGState(c);
+        [p addClip];
+        if (pressed)
+            gloss(c, CGRectMake(0, 0, 34, 30), rgb(90,112,140), rgb(60,86,120), rgb(44,70,104), rgb(52,78,112));
+        else
+            gloss(c, CGRectMake(0, 0, 34, 30), rgb(160,180,207), rgb(108,135,172), rgb(88,118,159), rgb(74,104,146));
+        CGContextRestoreGState(c);
+        [rgb(47,66,94) setStroke];
+        [p stroke];
+    });
+    return arrow ? stretch(image, 15, 7) : stretch(image, 8, 8);
+}
+
+static NSDictionary *textStyle(UIColor *color, CGFloat size) {
+    UIFont *font = size > 0 ? [UIFont boldSystemFontOfSize:size] : nil;
+    NSMutableDictionary *d = [NSMutableDictionary dictionary];
+    if ([UIDevice currentDevice].systemVersion.intValue < 7) {
+        d[UITextAttributeTextColor] = color;
+        d[UITextAttributeTextShadowColor] = [UIColor colorWithWhite:0 alpha:0.5];
+        d[UITextAttributeTextShadowOffset] = [NSValue valueWithUIOffset:UIOffsetMake(0, -1)];
+        if (font) d[UITextAttributeFont] = font;
+    } else {
+        NSShadow *shadow = [[NSShadow alloc] init];
+        shadow.shadowColor = [UIColor colorWithWhite:0 alpha:0.5];
+        shadow.shadowOffset = CGSizeMake(0, -1);
+        d[NSForegroundColorAttributeName] = color;
+        d[NSShadowAttributeName] = shadow;
+        if (font) d[NSFontAttributeName] = font;
+    }
+    return d;
+}
+
+static void freePixels(void *info, const void *data, size_t size) { WebPFree((void *)data); }
+
+/* iOS 6-10 cannot read WebP, so libwebp does it. Other formats go to UIKit. */
+static UIImage *decode(NSData *data) {
+    if (!data.length) return nil;
+    int w = 0, h = 0;
+    if (!WebPGetInfo(data.bytes, data.length, &w, &h)) return [UIImage imageWithData:data];
+    if (w <= 0 || h <= 0 || w > 2048 || h > 2048) return nil;
+    uint8_t *pixels = WebPDecodeRGBA(data.bytes, data.length, &w, &h);
+    if (!pixels) return nil;
+    CGDataProviderRef provider = CGDataProviderCreateWithData(NULL, pixels, (size_t)w * h * 4, freePixels);
+    CGColorSpaceRef space = CGColorSpaceCreateDeviceRGB();
+    CGImageRef cg = CGImageCreate(w, h, 8, 32, (size_t)w * 4, space,
+        (CGBitmapInfo)kCGImageAlphaLast, provider, NULL, NO, kCGRenderingIntentDefault);
+    UIImage *image = cg ? [UIImage imageWithCGImage:cg] : nil;
+    CGImageRelease(cg);
+    CGColorSpaceRelease(space);
+    CGDataProviderRelease(provider);
+    return image;
+}
+
+@implementation Skin
+
++ (UIColor *)paper {
+    static UIColor *color;
+    if (!color) color = [UIColor colorWithPatternImage:draw(CGSizeMake(8, 8), ^(CGContextRef c) {
+        [rgb(197,204,212) setFill];
+        UIRectFill(CGRectMake(0, 0, 8, 8));
+        [rgb(203,210,216) setFill];
+        UIRectFill(CGRectMake(0, 0, 3, 8));
+    })];
+    return color;
+}
+
++ (UIImage *)barImage {
+    return bar(44, rgb(244,245,247), rgb(211,214,220), rgb(196,200,208), rgb(171,176,186));
+}
+
++ (UIImage *)buttonImage:(BOOL)pressed { return button(pressed, NO); }
+
++ (UIImage *)bubble:(BOOL)mine {
+    UIImage *image = draw(CGSizeMake(44, 32), ^(CGContextRef c) {
+        CGRect body = CGRectMake(mine ? 1 : 7, 1, 36, 29);
+        UIBezierPath *p = [UIBezierPath bezierPathWithRoundedRect:body cornerRadius:14];
+        UIBezierPath *tail = [UIBezierPath bezierPath];
+        CGFloat edge = mine ? 37 : 7, tip = mine ? 43 : 1;
+        [tail moveToPoint:CGPointMake(edge, 17)];
+        [tail addQuadCurveToPoint:CGPointMake(tip, 30) controlPoint:CGPointMake(edge, 27)];
+        [tail addQuadCurveToPoint:CGPointMake(mine ? 30 : 14, 28) controlPoint:CGPointMake(edge, 31)];
+        [tail closePath];
+        UIColor *fill = mine ? rgb(150,220,70) : rgb(214,216,222);
+        CGContextSaveGState(c);
+        CGContextSetShadowWithColor(c, CGSizeMake(0, 1), 1.5f, [UIColor colorWithWhite:0 alpha:0.35].CGColor);
+        [fill setFill];
+        [tail fill];
+        [p fill];
+        CGContextRestoreGState(c);
+        CGContextSaveGState(c);
+        [p addClip];
+        gloss(c, body, mine ? rgb(196,240,138) : rgb(244,245,248), fill, fill,
+              mine ? rgb(178,238,92) : rgb(236,238,242));
+        CGContextRestoreGState(c);
+    });
+    return [image resizableImageWithCapInsets:UIEdgeInsetsMake(15, mine ? 16 : 22, 15, mine ? 22 : 16)
+                                 resizingMode:UIImageResizingModeStretch];
+}
+
++ (UIImage *)avatarPlaceholder {
+    return draw(CGSizeMake(44, 44), ^(CGContextRef c) {
+        [[UIBezierPath bezierPathWithRoundedRect:CGRectMake(0, 0, 44, 44) cornerRadius:7] addClip];
+        gloss(c, CGRectMake(0, 0, 44, 44), rgb(190,198,210), rgb(160,170,186), rgb(146,157,175), rgb(130,142,162));
+        [[UIColor whiteColor] setFill];
+        [[UIBezierPath bezierPathWithOvalInRect:CGRectMake(14, 8, 16, 18)] fill];
+        [[UIBezierPath bezierPathWithOvalInRect:CGRectMake(6, 28, 32, 30)] fill];
+    });
+}
+
++ (void)avatar:(NSString *)file done:(void (^)(UIImage *))done {
+    if (!file.length || [file rangeOfString:@".."].location != NSNotFound) return;
+    static NSCache *cache;
+    static NSOperationQueue *queue;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        cache = [[NSCache alloc] init];
+        queue = [[NSOperationQueue alloc] init];
+        queue.maxConcurrentOperationCount = 3; /* go easy on the 4s */
+    });
+    UIImage *known = [cache objectForKey:file];
+    if (known) { done(known); return; }
+    NSString *path = [file stringByAddingPercentEscapesUsingEncoding:NSUTF8StringEncoding];
+    NSURL *url = [NSURL URLWithString:
+        [@"https://characterai.io/i/80/static/avatars/" stringByAppendingFormat:@"%@?anim=0", path ?: @""]];
+    [queue addOperationWithBlock:^{
+        /* public picture: the token is not sent */
+        NSData *data = [NSURLConnection sendSynchronousRequest:[NSURLRequest requestWithURL:url]
+                                             returningResponse:NULL error:NULL];
+        UIImage *raw = decode(data);
+        if (!raw) return;
+        UIImage *round = draw(CGSizeMake(44, 44), ^(CGContextRef c) {
+            [[UIBezierPath bezierPathWithRoundedRect:CGRectMake(0, 0, 44, 44) cornerRadius:7] addClip];
+            CGFloat s = MAX(44 / raw.size.width, 44 / raw.size.height);
+            [raw drawInRect:CGRectMake((44 - raw.size.width * s) / 2, (44 - raw.size.height * s) / 2,
+                                       raw.size.width * s, raw.size.height * s)];
+        });
+        [cache setObject:round forKey:file];
+        dispatch_async(dispatch_get_main_queue(), ^{ done(round); });
+    }];
+}
+
++ (void)apply {
+    UINavigationBar *nav = [UINavigationBar appearance];
+    /* stretchable: iOS 7+ extends it under the status bar */
+    [nav setBackgroundImage:stretch(bar(44, rgb(180,193,212), rgb(132,154,184), rgb(116,140,173),
+                                        rgb(100,125,160)), 0, 0)
+              forBarMetrics:UIBarMetricsDefault];
+    [nav setTitleTextAttributes:textStyle([UIColor whiteColor], 20)];
+    [nav setTintColor:[UIDevice currentDevice].systemVersion.intValue >= 7 ? [UIColor whiteColor] : rgb(108,135,172)];
+
+    UIBarButtonItem *item = [UIBarButtonItem appearance];
+    [item setBackgroundImage:button(NO, NO) forState:UIControlStateNormal barMetrics:UIBarMetricsDefault];
+    [item setBackgroundImage:button(YES, NO) forState:UIControlStateHighlighted barMetrics:UIBarMetricsDefault];
+    [item setBackButtonBackgroundImage:button(NO, YES) forState:UIControlStateNormal barMetrics:UIBarMetricsDefault];
+    [item setBackButtonBackgroundImage:button(YES, YES) forState:UIControlStateHighlighted barMetrics:UIBarMetricsDefault];
+    [item setTitleTextAttributes:textStyle([UIColor whiteColor], 12) forState:UIControlStateNormal];
+
+    UITabBar *tabs = [UITabBar appearance];
+    [tabs setBackgroundImage:bar(49, rgb(72,72,74), rgb(38,38,40), rgb(6,6,8), rgb(0,0,0))];
+    [tabs setSelectionIndicatorImage:draw(CGSizeMake(70, 45), ^(CGContextRef c) {
+        [[UIColor colorWithWhite:1 alpha:0.16] setFill];
+        [[UIBezierPath bezierPathWithRoundedRect:CGRectMake(1, 1, 68, 43) cornerRadius:4] fill];
+    })];
+    [[UITabBarItem appearance] setTitleTextAttributes:textStyle([UIColor lightGrayColor], 0)
+                                             forState:UIControlStateNormal];
+    [[UITabBarItem appearance] setTitleTextAttributes:textStyle([UIColor whiteColor], 0)
+                                             forState:UIControlStateSelected];
+}
+@end
