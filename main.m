@@ -560,18 +560,13 @@ static NSString *escape(NSString *s) {
     if (!query.length) return;
     [bar resignFirstResponder];
     NSInteger number = ++self.search;
-    NSData *data = [NSJSONSerialization dataWithJSONObject:@{@"0": @{@"json": @{@"searchQuery": escape(query)}}}
-                                                   options:0 error:NULL];
-    NSString *input = [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
-    NSString *url = [@"https://character.ai/api/trpc/search.search?batch=1&input=" stringByAppendingString:escape(input)];
+    /* same call as the website's search page */
+    NSString *url = [@"https://neo.character.ai/search/v1/character?query=" stringByAppendingString:escape(query)];
     [UIApplication sharedApplication].networkActivityIndicatorVisible = YES;
     BG(^{
         NSString *error = nil;
-        id j = [CAI json:url token:[CAI token] error:&error];
-        id first = [typed(j, [NSArray class]) firstObject];
-        id node = typed(first, [NSDictionary class]);
-        for (NSString *key in @[@"result", @"data", @"json"]) node = typed(node[key], [NSDictionary class]);
-        NSArray *list = typed(node[@"characters"], [NSArray class]);
+        NSDictionary *j = [CAI get:url token:[CAI token] error:&error];
+        NSArray *list = typed(j[@"characters"], [NSArray class]);
         UI(^{
             [UIApplication sharedApplication].networkActivityIndicatorVisible = NO;
             if (number != self.search) return;
