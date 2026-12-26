@@ -8,6 +8,9 @@ It talks to Character.AI directly: no proxy and no computer needed.
 > account restricted. Character.AI's own rules, including age limits, still apply.
 > Use it at your own risk.
 
+Tested on an iPhone 4s running iOS 9.3.6 (earlier builds). **iOS 6, 7, 8 and 10
+are untested**: reports are welcome.
+
 ## Features
 - Recent chats, a For You tab, discover lists and character search
 - Character pictures (WebP is decoded with libwebp)
@@ -17,16 +20,42 @@ It talks to Character.AI directly: no proxy and no computer needed.
 Not supported: voice, images inside messages, creating characters.
 
 ## Install (jailbroken device)
+Download the files from the [Releases](../../releases) page.
 Open `OldChat.deb` with Filza, or install `OldChat.ipa` with AppSync Unified.
 
-## Your token
-The app asks for your Character.AI token. In a desktop browser, signed in on
-character.ai: developer tools > Network > a **GET** request to
-`plus.character.ai` > request headers > `Authorization: Token ...`
+## How to get your token
+OldChat asks for your Character.AI token the first time you open it. You need a
+computer for this step, once.
 
-**The token gives access to your account. Never share it, and never put it in an
-issue, a screenshot or a commit.** It is stored unencrypted in the app's
-preferences on the device.
+> **Your token is like a password: it gives access to your account.** Never
+> share it, and never post it in an issue, a screenshot, a HAR export or a commit.
+
+**Firefox**
+1. Go to [character.ai](https://character.ai) and sign in.
+2. Press `F12` and open the **Network** tab.
+3. In the filter box, type `method:GET plus.character.ai`.
+4. Press `F5` to reload the page.
+5. Click one of the requests in the list.
+6. Open the **Headers** tab and scroll to **Request Headers**.
+7. Find `Authorization: Token 0123abcd...`
+8. Copy **only the part after** `Token `.
+
+**Chrome / Edge**
+Same steps: `F12` > **Network** > filter on `plus.character.ai` > reload, click a
+request whose method is GET, then **Headers** > **Request Headers** >
+`Authorization`.
+
+**Common mistakes**
+- No `Authorization` line: you opened an `OPTIONS` request. Pick the `GET` one.
+- "No parameters for this request": you are on the *Request* tab, not *Headers*.
+
+**In the app**
+Type or paste the token in the field and press **Go** on the keyboard. To change
+it later, open **Chats** and tap **Token** (top left).
+
+The token is stored unencrypted in the app's preferences on your device. If you
+think it leaked, sign out of character.ai, sign back in, and check that the new
+token is different.
 
 ## Build (Linux)
 You need the toolchain from
