@@ -58,6 +58,10 @@ A jailbreak is required. Reports are welcome in the
 **Not supported:** voice, images inside messages, group chats, editing a
 character, creating or editing lorebooks, changing your profile picture.
 
+## Easter egg
+
+There is an easter egg hidden somewhere in the app. Good luck finding it.
+
 ## Install
 Download the files from the [Releases](../../releases) page.
 - `OldChat.deb`: open it with Filza and tap Install.
