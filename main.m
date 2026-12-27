@@ -2233,8 +2233,9 @@ static NSString *sha256(NSData *data) {
     return hex;
 }
 
-@interface MeVC : UITableViewController <UITextFieldDelegate, UIAlertViewDelegate,
-    UIGestureRecognizerDelegate>
+@interface MeVC : UITableViewController <UITextFieldDelegate, UIAlertViewDelegate>
+@property (nonatomic) int taps;
+@property (nonatomic) NSTimeInterval lastTap;
 @property (nonatomic, strong) NSDictionary *update; /* release asset */
 @property (nonatomic, strong) UIDocumentInteractionController *opener;
 @property (nonatomic) BOOL checking;
@@ -2276,9 +2277,14 @@ static NSString *sha256(NSData *data) {
 - (BOOL)textFieldShouldReturn:(UITextField *)f { [f resignFirstResponder]; return NO; }
 - (void)scrollViewWillBeginDragging:(UIScrollView *)v { [self.view endEditing:YES]; }
 
-- (BOOL)gestureRecognizer:(UIGestureRecognizer *)g shouldReceiveTouch:(UITouch *)touch {
-    return self.navigationController.topViewController == self
-        && [touch locationInView:g.view].x < 70;
+/* five quick taps on the empty left corner of the bar */
+- (void)cornerTap {
+    NSTimeInterval now = [NSDate timeIntervalSinceReferenceDate];
+    self.taps = now - self.lastTap < 1 ? self.taps + 1 : 1;
+    self.lastTap = now;
+    if (self.taps < 5) return;
+    self.taps = 0;
+    [self corner];
 }
 - (void)corner {
     [self.view endEditing:YES];
@@ -2289,13 +2295,11 @@ static NSString *sha256(NSData *data) {
 
 - (void)viewDidAppear:(BOOL)animated {
     [super viewDidAppear:animated];
-    if (![self.navigationController.navigationBar.gestureRecognizers count]) {
-        UITapGestureRecognizer *secret = [[UITapGestureRecognizer alloc] initWithTarget:self
-                                                                                 action:@selector(corner)];
-        secret.numberOfTapsRequired = 5;
-        secret.delegate = self;
-        secret.cancelsTouchesInView = NO;
-        [self.navigationController.navigationBar addGestureRecognizer:secret];
+    if (!self.navigationItem.leftBarButtonItem) {
+        UIButton *secret = [UIButton buttonWithType:UIButtonTypeCustom];
+        secret.frame = CGRectMake(0, 0, 60, 44);
+        [secret addTarget:self action:@selector(cornerTap) forControlEvents:UIControlEventTouchDown];
+        self.navigationItem.leftBarButtonItem = [[UIBarButtonItem alloc] initWithCustomView:secret];
     }
     if (![[CAI token] isEqual:self.loadedToken]) [self load];
 }

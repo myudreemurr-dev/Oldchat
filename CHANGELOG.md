@@ -1,5 +1,8 @@
 # Changelog
 
+## 0.20
+- Fixed: what was hiding could not be found at all
+
 ## 0.19
 - What was hiding now remembers things
 
