@@ -1,0 +1,32 @@
+# Changelog
+
+## 0.17 - Special symbols
+- Characters like ⟒ ⏃ ⏚ and styled letters like 𝓐 𝔸 now show instead of boxes
+- Works in messages, lists and profiles (not in the title bar or the text editors)
+- Bundled Noto fonts, so the app is now about 1.1 MB
+
+## 0.16 - Message tools and speed
+- Older messages load when you scroll to the top
+- Hold a message: copy, rewind, edit, delete, regenerate, switch versions
+- Smoother scrolling in long chats
+- Pictures and the recent chat list are kept on the phone
+- Warning: rewind and delete are permanent, on Character.AI too
+
+## 0.14 - Update download fix
+- Progress bar with a Cancel button
+- "Open in Filza" once the file is downloaded and verified
+
+## 0.13 - Character creation
+- Create a character with a picture from your photos
+- "My characters" list in the Me tab
+
+## 0.12 - Big update
+- Multiline messages and a Continue button
+- Chat options: new chat, history, rename, model, persona, lorebook
+- Character and creator profiles, profile editing, personas
+- Remove a chat from the recent list
+- Update check from GitHub
+- Character search fixed
+
+## 0.7 - First release
+- Unofficial Character.AI client for old iPhones (iOS 6 to 10)

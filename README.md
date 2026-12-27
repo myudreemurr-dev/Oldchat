@@ -8,34 +8,63 @@ It talks to Character.AI directly: no proxy and no computer needed.
 > account restricted. Character.AI's own rules, including age limits, still apply.
 > Use it at your own risk.
 
-Tested on an iPhone 4s running iOS 9.3.6 (earlier builds). **iOS 6, 7, 8 and 10
-are untested**: reports are welcome.
+## Compatibility
+| Device / system | Status |
+| --- | --- |
+| iPhone 4s, iOS 9.3.6 | Used during development (not every feature confirmed) |
+| iOS 6, 7, 8, 10 | Built for it, **untested** |
+| iPad, iPod touch | **Untested** (iPhone layout) |
 
-## Features
-- Recent chats, a For You tab, discover lists and character search
-- Older messages load when you scroll up
-- Hold a message: copy, rewind to it, regenerate, switch versions, edit, delete
+A jailbreak is required. Reports are welcome in the
+[issues](../../issues): give your device, iOS version and OldChat version.
+
+## What is supported
+
+**Chatting**
+- Recent chats, with the last list shown right away at launch
+- Older messages load when you scroll to the top
 - Multiline messages: Return adds a line, the Send button sends
 - Continue: tap the button with an empty field and the character goes on
-- Chat options: new chat, chat history, rename, chat model
-- Swipe a recent chat to remove it from the list
+- `*actions*`, `**bold**`, `_italic_`, `` `code` `` and `~~strike~~`
+
+**Messages** (hold one)
+- Copy, edit, delete
+- Rewind: delete everything after that message (cannot be undone)
+- Regenerate the last reply and switch between its versions
+
+**Chat options**
+- New chat, chat history, rename, choose the model
+- Pick a persona for this character
+- Lorebook, when the chat or character has one (experimental)
+- Swipe a recent chat to remove the character from the list
+
+**Discover and characters**
+- For You tab, discover lists and character search
 - Character and creator profiles
 - Create a character, with a picture from your photos
-- Edit your own name, username and bio
-- Personas: create, edit, delete, default one or one per character
-- Lorebooks: search, read, and set one for a chat (experimental)
-- Update check against the GitHub releases, with SHA-256 verification
-- Special symbols old iOS lacks (bundled Noto fonts, SIL Open Font License)
-- Character pictures (WebP is decoded with libwebp)
-- `*actions*`, `**bold**`, `_italic_`, `` `code` `` and `~~strike~~`
-- Old-school look, drawn entirely in code
+- List of your own characters, private ones included
 
-Not supported: voice, images inside messages, editing characters, changing
-your profile picture.
+**Your account**
+- Edit your name, username and bio
+- Personas: create, edit, delete, set a default one
+- Lorebooks: search and read them
 
-## Install (jailbroken device)
+**App**
+- Update from GitHub releases, with SHA-256 verification
+- Character pictures, kept on the phone after the first download
+- Special symbols that old iOS cannot show (bundled Noto fonts)
+- Old-school look
+
+**Not supported:** voice, images inside messages, group chats, editing a
+character, creating or editing lorebooks, changing your profile picture.
+
+## Install
 Download the files from the [Releases](../../releases) page.
-Open `OldChat.deb` with Filza, or install `OldChat.ipa` with AppSync Unified.
+- `OldChat.deb`: open it with Filza and tap Install.
+- `OldChat.ipa`: install it with AppSync Unified.
+
+**Updating:** open **Me > Check for updates > Download**, then **Open in Filza**
+and install. The app does not install by itself.
 
 ## How to get your token
 OldChat asks for your Character.AI token the first time you open it. You need a
@@ -87,6 +116,7 @@ Tests (any PC):
     gcc -I. tests/test_ws.c ws.c -o /tmp/ws && /tmp/ws
 
 ## Credits and license
-MIT, see `LICENSE`. Image decoding by
+MIT, see `LICENSE`. Made with the help of AI (Claude).
+Symbol fonts: Noto, SIL Open Font License, see `fonts/OFL.txt`. Image decoding by
 [libwebp](https://github.com/webmproject/libwebp) 1.5.0 (BSD license, see
 `third_party/libwebp/COPYING` and `PATENTS`).
