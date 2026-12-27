@@ -53,6 +53,53 @@ static void applyTurn(NSMutableDictionary *m, NSDictionary *turn) {
     setText(m, str(shown[@"raw_content"]));
 }
 
+/* ---------- Numbers for the hidden recap, kept on this phone only ---------- */
+static NSString *statsKey(void) { return [@"stats-" stringByAppendingString:[CAI accountID] ?: @""]; }
+static NSMutableDictionary *stats(void) {
+    NSMutableDictionary *d = [NSMutableDictionary dictionary];
+    [d addEntriesFromDictionary:[[NSUserDefaults standardUserDefaults] dictionaryForKey:statsKey()]];
+    if (!d[@"since"]) d[@"since"] = [NSDate date];
+    return d;
+}
+static void keepStats(NSDictionary *d) {
+    [[NSUserDefaults standardUserDefaults] setObject:d forKey:statsKey()];
+    [[NSUserDefaults standardUserDefaults] synchronize];
+}
+static void count1(NSString *name, double add) {
+    NSMutableDictionary *d = stats();
+    d[name] = @([d[name] doubleValue] + add);
+    keepStats(d);
+}
+/* text = "" for Continue */
+static void countSent(NSString *cid, NSString *name, NSString *avatar, NSString *text) {
+    if (!cid.length) return;
+    NSMutableDictionary *d = stats();
+    if (!text.length) {
+        d[@"continued"] = @([d[@"continued"] intValue] + 1);
+    } else {
+        d[@"sent"] = @([d[@"sent"] intValue] + 1);
+        d[@"letters"] = @([d[@"letters"] longLongValue] + (long long)text.length);
+        d[@"longest"] = @(MAX([d[@"longest"] intValue], (int)text.length));
+        NSInteger hour = [[[NSCalendar currentCalendar] components:NSHourCalendarUnit fromDate:[NSDate date]] hour];
+        NSMutableArray *hours = [d[@"hours"] mutableCopy] ?: [NSMutableArray array];
+        while (hours.count < 24) [hours addObject:@0];
+        hours[hour] = @([hours[hour] intValue] + 1);
+        d[@"hours"] = hours;
+    }
+    NSMutableDictionary *all = [NSMutableDictionary dictionary];
+    [all addEntriesFromDictionary:d[@"characters"]];
+    all[cid] = @{@"name": name ?: @"?", @"avatar": avatar ?: @"", @"n": @([all[cid][@"n"] intValue] + 1)};
+    d[@"characters"] = all;
+    keepStats(d);
+}
+/* time with the app on screen */
+static NSDate *openedAt;
+static void startClock(void) { openedAt = [NSDate date]; }
+static void stopClock(void) {
+    if (openedAt && [CAI accountID]) count1(@"seconds", -[openedAt timeIntervalSinceNow]);
+    openedAt = nil;
+}
+
 /* Markdown-like text to what the labels display */
 static NSAttributedString *rich(NSString *raw, CGFloat size, UIColor *color) {
     NSUInteger n = raw.length;
@@ -1269,6 +1316,7 @@ static NSMutableArray *page(NSString *chat, NSString *token, NSString **next, NS
         }];
         UI(^{
             [self busy:NO];
+            if (ok) countSent(self.characterID, self.title, self.avatar, text);
             if (!ok) {
                 if (!self.field.text.length) self.field.text = text;
                 [self layoutBar];
@@ -1400,6 +1448,7 @@ static NSMutableArray *page(NSString *chat, NSString *token, NSString **next, NS
         notes[k] = @0;
     setText(m, @"\u2026");
     [self refresh];
+    count1(@"regenerated", 1);
     [self run:@{@"command": @"generate_turn_candidate", @"origin_id": @"web-next", @"request_id": [CAI uuid],
         @"payload": @{@"character_id": self.characterID, @"previous_annotations": notes,
             @"selected_language": @"", @"tts_enabled": @NO, @"user_name": @"", @"turn_key": [self keyOf:m]}}
@@ -2062,67 +2111,120 @@ static NSData *avatarJPEG(UIImage *image) {
 }
 @end
 
+static NSString *version(void) {
+    return [[NSBundle mainBundle] objectForInfoDictionaryKey:@"CFBundleShortVersionString"];
+}
 /* ---------- ??? ---------- */
-/* Nothing here touches the real Wi-Fi, and nothing is typed or sent. */
-@interface FactoryVC : UITableViewController
-@property (nonatomic, strong) NSArray *networks; /* @[name, what happens] */
-@property (nonatomic) BOOL busy;
+@interface RecapVC : UITableViewController <UIActionSheetDelegate>
+@property (nonatomic, strong) NSArray *sections; /* @[title, @[@[label, value, avatar?]]] */
 @end
 
-@implementation FactoryVC
+@implementation RecapVC
+static NSString *duration(double seconds) {
+    long m = (long)(seconds / 60);
+    if (m < 1) return @"less than a minute";
+    return m < 60 ? [NSString stringWithFormat:@"%ld min", m]
+                  : [NSString stringWithFormat:@"%ld h %ld min", m / 60, m % 60];
+}
+static NSString *number(id v) { return [NSString stringWithFormat:@"%lld", [v longLongValue]]; }
+
 - (void)viewDidLoad {
     [super viewDidLoad];
-    self.title = @"无线网络 WLAN";
-    self.tableView.backgroundView = nil;
-    self.tableView.backgroundColor = [UIColor colorWithRed:0 green:0.1 blue:0.45 alpha:1];
-    self.tableView.separatorColor = [UIColor colorWithRed:0 green:0.6 blue:0.7 alpha:1];
-    self.navigationItem.leftBarButtonItem = [[UIBarButtonItem alloc] initWithTitle:@"退出 EXIT"
+    self.title = @"Your recap";
+    self.navigationItem.leftBarButtonItem = [[UIBarButtonItem alloc] initWithTitle:@"Close"
         style:UIBarButtonItemStyleBordered target:self action:@selector(close)];
-    self.networks = @[
-        @[@"FREE_WIFI_NOT_A_TRAP", @"It was a trap."],
-        @[@"iPhone de Jean-Pierre", @"Jean-Pierre asks: is that your final answer?"],
-        @[@"TP-LINK_5G (really 2G)", @"Connected at 3 KB/s. Enjoy 2011."],
-        @[@"SkyNet_Guest", @"Access granted. That is not good news."],
-        @[@"C.AI_MAINFRAME", @"*the mainframe looks at you* \"...who are you?\""],
-        @[@"恢复出厂设置 FACTORY RESET", @"Just kidding. Nothing was touched."]];
+    self.navigationItem.rightBarButtonItem = [[UIBarButtonItem alloc] initWithTitle:@"Reset"
+        style:UIBarButtonItemStyleBordered target:self action:@selector(reset)];
+    [self fill];
 }
 - (void)close { [self dismissViewControllerAnimated:YES completion:nil]; }
-- (NSInteger)tableView:(UITableView *)t numberOfRowsInSection:(NSInteger)s { return self.networks.count; }
-- (NSString *)tableView:(UITableView *)t titleForHeaderInSection:(NSInteger)s { return nil; }
+- (void)reset {
+    [[[UIActionSheet alloc] initWithTitle:@"Start counting again from zero?" delegate:self
+        cancelButtonTitle:@"Cancel" destructiveButtonTitle:@"Reset" otherButtonTitles:nil]
+        showInView:self.view.window];
+}
+- (void)actionSheet:(UIActionSheet *)sheet clickedButtonAtIndex:(NSInteger)index {
+    if (index != sheet.destructiveButtonIndex) return;
+    [[NSUserDefaults standardUserDefaults] removeObjectForKey:statsKey()];
+    startClock();
+    [self fill];
+}
+
+- (void)fill {
+    stopClock(); /* include the current visit */
+    startClock();
+    NSMutableDictionary *d = stats();
+    keepStats(d);
+    NSArray *top = [[d[@"characters"] allValues] sortedArrayUsingComparator:^NSComparisonResult(id x, id y) {
+        return [y[@"n"] compare:x[@"n"]];
+    }];
+    NSMutableArray *favourites = [NSMutableArray array];
+    for (NSDictionary *c in top) {
+        if (favourites.count == 5) break;
+        int n = [c[@"n"] intValue];
+        [favourites addObject:@[c[@"name"],
+            [NSString stringWithFormat:@"%d time%@", n, n > 1 ? @"s" : @""], c[@"avatar"]]];
+    }
+    NSArray *hours = d[@"hours"];
+    NSUInteger best = 0;
+    for (NSUInteger i = 1; i < hours.count; i++)
+        if ([hours[i] intValue] > [hours[best] intValue]) best = i;
+    NSString *since = [NSDateFormatter localizedStringFromDate:d[@"since"]
+        dateStyle:NSDateFormatterMediumStyle timeStyle:NSDateFormatterNoStyle];
+    NSArray *messages = @[
+        @[@"Messages sent", number(d[@"sent"])],
+        @[@"Letters typed", number(d[@"letters"])],
+        @[@"Longest message", [number(d[@"longest"]) stringByAppendingString:@" letters"]],
+        @[@"Continue pressed", number(d[@"continued"])],
+        @[@"Regenerated", number(d[@"regenerated"])],
+        @[@"Favourite hour", hours.count && [hours[best] intValue]
+            ? [NSString stringWithFormat:@"%lu:00", (unsigned long)best] : @"-"]];
+    NSArray *app = @[
+        @[@"Time in OldChat", duration([d[@"seconds"] doubleValue])],
+        @[@"Characters met", number(@(top.count))],
+        @[@"Counting since", since],
+        @[@"OldChat", version()],
+        @[@"iOS", [[UIDevice currentDevice] systemVersion]]];
+    NSMutableArray *sections = [NSMutableArray array];
+    if (favourites.count) [sections addObject:@[@"You talked most with", favourites]];
+    [sections addObject:@[@"Your messages", messages]];
+    [sections addObject:@[@"The app", app]];
+    self.sections = sections;
+    [self.tableView reloadData];
+}
+
+- (NSInteger)numberOfSectionsInTableView:(UITableView *)t { return self.sections.count; }
+- (NSInteger)tableView:(UITableView *)t numberOfRowsInSection:(NSInteger)s { return [self.sections[s][1] count]; }
+- (NSString *)tableView:(UITableView *)t titleForHeaderInSection:(NSInteger)s { return self.sections[s][0]; }
+- (NSString *)tableView:(UITableView *)t titleForFooterInSection:(NSInteger)s {
+    return s == (NSInteger)self.sections.count - 1
+        ? @"Counted on this phone since this feature arrived. Nothing is sent anywhere." : nil;
+}
 - (UITableViewCell *)tableView:(UITableView *)t cellForRowAtIndexPath:(NSIndexPath *)p {
-    UITableViewCell *cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle reuseIdentifier:nil];
-    cell.backgroundColor = [UIColor colorWithRed:0 green:0.14 blue:0.55 alpha:1];
-    cell.textLabel.backgroundColor = cell.detailTextLabel.backgroundColor = [UIColor clearColor];
-    cell.textLabel.textColor = [UIColor colorWithRed:1 green:0.95 blue:0.2 alpha:1];
-    cell.textLabel.font = [UIFont fontWithName:@"Courier-Bold" size:15];
-    cell.detailTextLabel.textColor = [UIColor cyanColor];
-    cell.detailTextLabel.font = [UIFont fontWithName:@"Courier" size:12];
-    cell.textLabel.text = self.networks[p.row][0];
-    BOOL reset = p.row == (NSInteger)self.networks.count - 1;
-    cell.detailTextLabel.text = reset ? @"危险 DANGER"
-        : [@"信号 " stringByAppendingString:[@"▮▮▮▮" substringToIndex:4 - p.row % 4]];
+    NSArray *row = self.sections[p.section][1][p.row];
+    BOOL person = row.count > 2;
+    if (person) {
+        UITableViewCell *cell = personCell(t, row[0], row[1], row[2]);
+        cell.accessoryType = UITableViewCellAccessoryNone;
+        cell.selectionStyle = UITableViewCellSelectionStyleNone;
+        return cell;
+    }
+    UITableViewCell *cell = [t dequeueReusableCellWithIdentifier:@"v"];
+    if (!cell) {
+        cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleValue1 reuseIdentifier:@"v"];
+        cell.selectionStyle = UITableViewCellSelectionStyleNone;
+        cell.textLabel.font = [UIFont boldSystemFontOfSize:15];
+    }
+    cell.textLabel.text = row[0];
+    cell.detailTextLabel.text = row[1];
     return cell;
 }
-- (void)tableView:(UITableView *)t didSelectRowAtIndexPath:(NSIndexPath *)p {
-    [t deselectRowAtIndexPath:p animated:YES];
-    if (self.busy) return;
-    self.busy = YES;
-    self.title = @"正在连接…";
-    NSString *name = self.networks[p.row][0], *end = self.networks[p.row][1];
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 1500 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
-        self.busy = NO;
-        self.title = @"无线网络 WLAN";
-        if (!self.view.window) return; /* closed meanwhile */
-        [[[UIAlertView alloc] initWithTitle:name message:end delegate:nil cancelButtonTitle:@"确定 OK"
-                          otherButtonTitles:nil] show];
-    });
+- (CGFloat)tableView:(UITableView *)t heightForRowAtIndexPath:(NSIndexPath *)p {
+    return [self.sections[p.section][1][p.row] count] > 2 ? 60 : 44;
 }
 @end
 
 /* ---------- Me ---------- */
-static NSString *version(void) {
-    return [[NSBundle mainBundle] objectForInfoDictionaryKey:@"CFBundleShortVersionString"];
-}
 static NSString *sha256(NSData *data) {
     unsigned char digest[CC_SHA256_DIGEST_LENGTH];
     CC_SHA256(data.bytes, (CC_LONG)data.length, digest);
@@ -2181,7 +2283,7 @@ static NSString *sha256(NSData *data) {
 - (void)corner {
     [self.view endEditing:YES];
     [self presentViewController:[[UINavigationController alloc]
-        initWithRootViewController:[[FactoryVC alloc] initWithStyle:UITableViewStyleGrouped]]
+        initWithRootViewController:[[RecapVC alloc] initWithStyle:UITableViewStyleGrouped]]
                        animated:YES completion:nil];
 }
 
@@ -2548,6 +2650,8 @@ static UINavigationController *tab(UIViewController *vc, NSString *title, int ki
     [self.window makeKeyAndVisible];
     return YES;
 }
+- (void)applicationDidBecomeActive:(UIApplication *)app { startClock(); }
+- (void)applicationWillResignActive:(UIApplication *)app { stopClock(); }
 @end
 
 int main(int argc, char *argv[]) {

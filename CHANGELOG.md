@@ -1,5 +1,8 @@
 # Changelog
 
+## 0.19
+- What was hiding now remembers things
+
 ## 0.18
 - Something is hiding somewhere
 
