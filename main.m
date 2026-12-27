@@ -2062,6 +2062,63 @@ static NSData *avatarJPEG(UIImage *image) {
 }
 @end
 
+/* ---------- ??? ---------- */
+/* Nothing here touches the real Wi-Fi, and nothing is typed or sent. */
+@interface FactoryVC : UITableViewController
+@property (nonatomic, strong) NSArray *networks; /* @[name, what happens] */
+@property (nonatomic) BOOL busy;
+@end
+
+@implementation FactoryVC
+- (void)viewDidLoad {
+    [super viewDidLoad];
+    self.title = @"无线网络 WLAN";
+    self.tableView.backgroundView = nil;
+    self.tableView.backgroundColor = [UIColor colorWithRed:0 green:0.1 blue:0.45 alpha:1];
+    self.tableView.separatorColor = [UIColor colorWithRed:0 green:0.6 blue:0.7 alpha:1];
+    self.navigationItem.leftBarButtonItem = [[UIBarButtonItem alloc] initWithTitle:@"退出 EXIT"
+        style:UIBarButtonItemStyleBordered target:self action:@selector(close)];
+    self.networks = @[
+        @[@"FREE_WIFI_NOT_A_TRAP", @"It was a trap."],
+        @[@"iPhone de Jean-Pierre", @"Jean-Pierre asks: is that your final answer?"],
+        @[@"TP-LINK_5G (really 2G)", @"Connected at 3 KB/s. Enjoy 2011."],
+        @[@"SkyNet_Guest", @"Access granted. That is not good news."],
+        @[@"C.AI_MAINFRAME", @"*the mainframe looks at you* \"...who are you?\""],
+        @[@"恢复出厂设置 FACTORY RESET", @"Just kidding. Nothing was touched."]];
+}
+- (void)close { [self dismissViewControllerAnimated:YES completion:nil]; }
+- (NSInteger)tableView:(UITableView *)t numberOfRowsInSection:(NSInteger)s { return self.networks.count; }
+- (NSString *)tableView:(UITableView *)t titleForHeaderInSection:(NSInteger)s { return nil; }
+- (UITableViewCell *)tableView:(UITableView *)t cellForRowAtIndexPath:(NSIndexPath *)p {
+    UITableViewCell *cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle reuseIdentifier:nil];
+    cell.backgroundColor = [UIColor colorWithRed:0 green:0.14 blue:0.55 alpha:1];
+    cell.textLabel.backgroundColor = cell.detailTextLabel.backgroundColor = [UIColor clearColor];
+    cell.textLabel.textColor = [UIColor colorWithRed:1 green:0.95 blue:0.2 alpha:1];
+    cell.textLabel.font = [UIFont fontWithName:@"Courier-Bold" size:15];
+    cell.detailTextLabel.textColor = [UIColor cyanColor];
+    cell.detailTextLabel.font = [UIFont fontWithName:@"Courier" size:12];
+    cell.textLabel.text = self.networks[p.row][0];
+    BOOL reset = p.row == (NSInteger)self.networks.count - 1;
+    cell.detailTextLabel.text = reset ? @"危险 DANGER"
+        : [@"信号 " stringByAppendingString:[@"▮▮▮▮" substringToIndex:4 - p.row % 4]];
+    return cell;
+}
+- (void)tableView:(UITableView *)t didSelectRowAtIndexPath:(NSIndexPath *)p {
+    [t deselectRowAtIndexPath:p animated:YES];
+    if (self.busy) return;
+    self.busy = YES;
+    self.title = @"正在连接…";
+    NSString *name = self.networks[p.row][0], *end = self.networks[p.row][1];
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 1500 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+        self.busy = NO;
+        self.title = @"无线网络 WLAN";
+        if (!self.view.window) return; /* closed meanwhile */
+        [[[UIAlertView alloc] initWithTitle:name message:end delegate:nil cancelButtonTitle:@"确定 OK"
+                          otherButtonTitles:nil] show];
+    });
+}
+@end
+
 /* ---------- Me ---------- */
 static NSString *version(void) {
     return [[NSBundle mainBundle] objectForInfoDictionaryKey:@"CFBundleShortVersionString"];
@@ -2074,7 +2131,8 @@ static NSString *sha256(NSData *data) {
     return hex;
 }
 
-@interface MeVC : UITableViewController <UITextFieldDelegate, UIAlertViewDelegate>
+@interface MeVC : UITableViewController <UITextFieldDelegate, UIAlertViewDelegate,
+    UIGestureRecognizerDelegate>
 @property (nonatomic, strong) NSDictionary *update; /* release asset */
 @property (nonatomic, strong) UIDocumentInteractionController *opener;
 @property (nonatomic) BOOL checking;
@@ -2116,8 +2174,27 @@ static NSString *sha256(NSData *data) {
 - (BOOL)textFieldShouldReturn:(UITextField *)f { [f resignFirstResponder]; return NO; }
 - (void)scrollViewWillBeginDragging:(UIScrollView *)v { [self.view endEditing:YES]; }
 
+- (BOOL)gestureRecognizer:(UIGestureRecognizer *)g shouldReceiveTouch:(UITouch *)touch {
+    return self.navigationController.topViewController == self
+        && [touch locationInView:g.view].x < 70;
+}
+- (void)corner {
+    [self.view endEditing:YES];
+    [self presentViewController:[[UINavigationController alloc]
+        initWithRootViewController:[[FactoryVC alloc] initWithStyle:UITableViewStyleGrouped]]
+                       animated:YES completion:nil];
+}
+
 - (void)viewDidAppear:(BOOL)animated {
     [super viewDidAppear:animated];
+    if (![self.navigationController.navigationBar.gestureRecognizers count]) {
+        UITapGestureRecognizer *secret = [[UITapGestureRecognizer alloc] initWithTarget:self
+                                                                                 action:@selector(corner)];
+        secret.numberOfTapsRequired = 5;
+        secret.delegate = self;
+        secret.cancelsTouchesInView = NO;
+        [self.navigationController.navigationBar addGestureRecognizer:secret];
+    }
     if (![[CAI token] isEqual:self.loadedToken]) [self load];
 }
 

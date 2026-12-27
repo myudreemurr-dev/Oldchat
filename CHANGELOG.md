@@ -1,5 +1,8 @@
 # Changelog
 
+## 0.18
+- Something is hiding somewhere
+
 ## 0.17 - Special symbols
 - Characters like ⟒ ⏃ ⏚ and styled letters like 𝓐 𝔸 now show instead of boxes
 - Works in messages, lists and profiles (not in the title bar or the text editors)
