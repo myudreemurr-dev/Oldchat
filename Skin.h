@@ -3,6 +3,8 @@
 /* Old-school look: everything is drawn in code, same result from iOS 6 to 10. */
 @interface Skin : NSObject
 + (void)apply;
+/* Gives the characters iOS has no glyph for a bundled font. Returns YES if any needed it. */
++ (BOOL)addSymbols:(NSMutableAttributedString *)text size:(CGFloat)size;
 + (UIColor *)paper;                       /* pinstripe background */
 + (UIImage *)bubble:(BOOL)mine;
 + (UIImage *)barImage;                    /* silver input bar */

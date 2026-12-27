@@ -78,6 +78,7 @@ static NSAttributedString *rich(NSString *raw, CGFloat size, UIColor *color) {
             [a addAttribute:NSForegroundColorAttributeName value:[color colorWithAlphaComponent:0.65] range:r];
         if (s[i] & MD_STRIKE) [a addAttribute:NSStrikethroughStyleAttributeName value:@1 range:r];
     }
+    [Skin addSymbols:a size:size];
     return a;
 }
 static NSString *plain(NSString *raw) { return [rich(raw, 12, [UIColor blackColor]) string]; }
@@ -204,6 +205,22 @@ static void startChat(UIViewController *from, NSString *cid, NSString *known, NS
 }
 
 /* Cell with an avatar */
+/* nil when the system font can show all of it */
+static NSAttributedString *fancy(NSString *text, UIFont *font, UIColor *color) {
+    if (!text.length) return nil;
+    NSMutableAttributedString *a = [[NSMutableAttributedString alloc] initWithString:text
+        attributes:@{NSFontAttributeName: font, NSForegroundColorAttributeName: color}];
+    return [Skin addSymbols:a size:font.pointSize] ? a : nil;
+}
+static void show(UILabel *label, NSString *text) {
+    NSTextAlignment align = label.textAlignment;
+    NSLineBreakMode cut = label.lineBreakMode;
+    NSAttributedString *a = fancy(text, label.font, label.textColor ?: [UIColor blackColor]);
+    if (a) label.attributedText = a; else label.text = text;
+    label.textAlignment = align;
+    label.lineBreakMode = cut;
+}
+
 static UITableViewCell *personCell(UITableView *t, NSString *title, NSString *detail, NSString *avatar) {
     UITableViewCell *cell = [t dequeueReusableCellWithIdentifier:@"c"];
     if (!cell) {
@@ -213,8 +230,8 @@ static UITableViewCell *personCell(UITableView *t, NSString *title, NSString *de
         cell.detailTextLabel.font = [UIFont systemFontOfSize:12];
         cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
     }
-    cell.textLabel.text = title;
-    cell.detailTextLabel.text = detail;
+    show(cell.textLabel, title);
+    show(cell.detailTextLabel, detail);
     cell.imageView.image = [Skin avatarPlaceholder];
     cell.tag++; /* do not apply the picture of a recycled row */
     NSInteger tag = cell.tag;
@@ -247,12 +264,15 @@ static UITableViewCell *textCell(UITableView *t, NSString *text) {
         cell.textLabel.font = [UIFont systemFontOfSize:14];
         cell.selectionStyle = UITableViewCellSelectionStyleNone;
     }
-    cell.textLabel.text = text;
+    show(cell.textLabel, text);
     return cell;
 }
 static CGFloat textHeight(UITableView *t, NSString *text) {
     CGSize size = [text sizeWithFont:[UIFont systemFontOfSize:14]
         constrainedToSize:CGSizeMake(t.bounds.size.width - 40, 100000) lineBreakMode:NSLineBreakByWordWrapping];
+    NSAttributedString *mixed = fancy(text, [UIFont systemFontOfSize:14], [UIColor blackColor]);
+    if (mixed) size = [mixed boundingRectWithSize:CGSizeMake(t.bounds.size.width - 40, 100000)
+        options:NSStringDrawingUsesLineFragmentOrigin context:nil].size;
     return MAX(44, ceilf(size.height) + 22);
 }
 static UITableViewCell *buttonCell(UITableView *t, NSString *title) {
@@ -277,12 +297,12 @@ static UIView *profileHeader(CGFloat width, NSString *name, NSString *detail, NS
     NSArray *lines = @[name ?: @"", detail ?: @""];
     for (int i = 0; i < 2; i++) {
         UILabel *l = [[UILabel alloc] initWithFrame:CGRectMake(10, 98 + i * 26, width - 20, i ? 20 : 26)];
-        l.text = lines[i];
         l.textAlignment = NSTextAlignmentCenter;
         l.font = i ? [UIFont systemFontOfSize:13] : [UIFont boldSystemFontOfSize:20];
         l.textColor = i ? [UIColor grayColor] : [UIColor blackColor];
         l.backgroundColor = [UIColor clearColor];
         l.autoresizingMask = UIViewAutoresizingFlexibleWidth;
+        show(l, lines[i]); /* after font and colour are set */
         [view addSubview:l];
     }
     return view;
@@ -634,7 +654,7 @@ static NSString *personaName(NSDictionary *p) {
     UITableViewCell *cell = [t dequeueReusableCellWithIdentifier:@"p"];
     if (!cell) cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:@"p"];
     NSDictionary *persona = p.row >= [self extra] ? self.personas[p.row - [self extra]] : nil;
-    cell.textLabel.text = persona ? personaName(persona) : @"Use my default persona";
+    show(cell.textLabel, persona ? personaName(persona) : @"Use my default persona");
     BOOL checked = persona ? [str(persona[@"external_id"]) isEqual:self.current] : !self.current.length;
     cell.accessoryType = checked ? UITableViewCellAccessoryCheckmark : UITableViewCellAccessoryNone;
     return cell;
@@ -815,7 +835,7 @@ static void showLorebook(UIViewController *from, NSString *lorebook, NSString *c
         cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
     }
     NSDictionary *book = typed([self list:p.section][p.row], [NSDictionary class]);
-    cell.textLabel.text = str(book[@"name"]);
+    show(cell.textLabel, str(book[@"name"]));
     cell.detailTextLabel.text = str(book[@"description"]);
     return cell;
 }

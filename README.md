@@ -25,6 +25,7 @@ are untested**: reports are welcome.
 - Personas: create, edit, delete, default one or one per character
 - Lorebooks: search, read, and set one for a chat (experimental)
 - Update check against the GitHub releases, with SHA-256 verification
+- Special symbols old iOS lacks (bundled Noto fonts, SIL Open Font License)
 - Character pictures (WebP is decoded with libwebp)
 - `*actions*`, `**bold**`, `_italic_`, `` `code` `` and `~~strike~~`
 - Old-school look, drawn entirely in code

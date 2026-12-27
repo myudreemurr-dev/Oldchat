@@ -1,4 +1,5 @@
 #import "Skin.h"
+#import <CoreText/CoreText.h>
 #include "third_party/libwebp/src/webp/decode.h"
 
 static UIColor *rgb(int r, int g, int b) {
@@ -109,7 +110,58 @@ static UIImage *decode(NSData *data) {
     return image;
 }
 
+/* Emoji that the old system shows in colour: leave those alone */
+static BOOL isEmoji(uint32_t c) {
+    static const uint32_t ranges[][2] = {{0x231A,0x231B},{0x23E9,0x23F3},{0x25FD,0x25FE},{0x2614,0x2615},
+        {0x2648,0x2653},{0x267F,0x267F},{0x2693,0x2693},{0x26A1,0x26A1},{0x26AA,0x26AB},{0x26BD,0x26BE},
+        {0x26C4,0x26C5},{0x26CE,0x26CE},{0x26D4,0x26D4},{0x26EA,0x26EA},{0x26F2,0x26F5},{0x26FA,0x26FD},
+        {0x2705,0x2705},{0x270A,0x270B},{0x2728,0x2728},{0x274C,0x274E},{0x2753,0x2757},{0x2795,0x2797},
+        {0x27B0,0x27BF},{0x2B1B,0x2B1C},{0x2B50,0x2B55},{0x1F000,0x1FAFF}};
+    for (size_t i = 0; i < sizeof(ranges) / sizeof(ranges[0]); i++)
+        if (c >= ranges[i][0] && c <= ranges[i][1]) return YES;
+    return NO;
+}
+
+static BOOL hasGlyph(CTFontRef font, const unichar *chars, CFIndex n) {
+    CGGlyph glyphs[2] = {0, 0};
+    return CTFontGetGlyphsForCharacters(font, chars, glyphs, n);
+}
+
 @implementation Skin
+
++ (BOOL)addSymbols:(NSMutableAttributedString *)a size:(CGFloat)size {
+    static NSArray *names;
+    static CTFontRef base, symbols[3];
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        names = @[@"NotoSansSymbols2-Regular", @"NotoSansSymbols-Regular", @"NotoSansMath-Regular"];
+        base = CTFontCreateWithName(CFSTR("Helvetica"), 15, NULL);
+        for (int i = 0; i < 3; i++) symbols[i] = CTFontCreateWithName((__bridge CFStringRef)names[i], 15, NULL);
+    });
+    NSString *s = a.string;
+    BOOL found = NO;
+    for (NSUInteger i = 0; i < s.length; ) {
+        unichar pair[2] = {[s characterAtIndex:i], 0};
+        NSUInteger n = 1;
+        uint32_t c = pair[0];
+        if (c < 0x1D00) { i++; continue; } /* plain text, the common case */
+        if (CFStringIsSurrogateHighCharacter(pair[0]) && i + 1 < s.length) {
+            pair[1] = [s characterAtIndex:i + 1];
+            c = CFStringGetLongCharacterForSurrogatePair(pair[0], pair[1]);
+            n = 2;
+        }
+        BOOL colour = isEmoji(c) || (i + n < s.length && [s characterAtIndex:i + n] == 0xFE0F);
+        if (!colour && !hasGlyph(base, pair, n))
+            for (int f = 0; f < 3; f++) {
+                if (!hasGlyph(symbols[f], pair, n)) continue;
+                UIFont *font = [UIFont fontWithName:names[f] size:size];
+                if (font) { [a addAttribute:NSFontAttributeName value:font range:NSMakeRange(i, n)]; found = YES; }
+                break;
+            }
+        i += n;
+    }
+    return found;
+}
 
 + (UIColor *)paper {
     static UIColor *color;
