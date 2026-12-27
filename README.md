@@ -14,7 +14,7 @@ are untested**: reports are welcome.
 ## Features
 - Recent chats, a For You tab, discover lists and character search
 - Older messages load when you scroll up
-- Tap a message: copy, regenerate, switch versions, edit, delete
+- Hold a message: copy, rewind to it, regenerate, switch versions, edit, delete
 - Multiline messages: Return adds a line, the Send button sends
 - Continue: tap the button with an empty field and the character goes on
 - Chat options: new chat, chat history, rename, chat model

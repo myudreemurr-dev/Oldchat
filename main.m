@@ -1032,6 +1032,8 @@ static void showLorebooks(UIViewController *from, NSString *chat) {
     [self.bar addSubview:self.hint];
     self.navigationItem.rightBarButtonItem = [[UIBarButtonItem alloc] initWithTitle:@"Options"
         style:UIBarButtonItemStyleBordered target:self action:@selector(menu)];
+    [self.table addGestureRecognizer:[[UILongPressGestureRecognizer alloc]
+        initWithTarget:self action:@selector(hold:)]];
     [self.view addSubview:self.table];
     [self.view addSubview:self.bar];
     [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(keyboard:)
@@ -1313,6 +1315,14 @@ static NSMutableArray *page(NSString *chat, NSString *token, NSString **next, NS
 /* ---- Actions on one message ---- */
 - (void)tableView:(UITableView *)t didSelectRowAtIndexPath:(NSIndexPath *)p {
     [self.field resignFirstResponder];
+}
+
+/* Holding a message opens its menu */
+- (void)hold:(UILongPressGestureRecognizer *)press {
+    if (press.state != UIGestureRecognizerStateBegan) return;
+    NSIndexPath *p = [self.table indexPathForRowAtPoint:[press locationInView:self.table]];
+    if (!p) return;
+    [self.field resignFirstResponder];
     NSMutableDictionary *m = self.messages[p.row];
     self.target = m;
     NSArray *cands = m[@"cands"];
@@ -1331,6 +1341,7 @@ static NSMutableArray *page(NSString *chat, NSString *token, NSString **next, NS
         if (i > 0) [sheet addButtonWithTitle:@"Previous version"];
         if (i + 1 < cands.count) [sheet addButtonWithTitle:@"Next version"];
     }
+    if (free && m != [self.messages lastObject]) [sheet addButtonWithTitle:@"Rewind to here"];
     if (free && m[@"cand"]) [sheet addButtonWithTitle:@"Edit"];
     if (free) sheet.destructiveButtonIndex = [sheet addButtonWithTitle:@"Delete"];
     sheet.cancelButtonIndex = [sheet addButtonWithTitle:@"Cancel"];
@@ -1419,18 +1430,28 @@ static NSMutableArray *page(NSString *chat, NSString *token, NSString **next, NS
     [self.navigationController pushViewController:editor animated:YES];
 }
 
-- (void)remove:(NSMutableDictionary *)m {
+/* The messages that come after m */
+- (NSArray *)after:(NSDictionary *)m {
+    NSUInteger i = [self.messages indexOfObjectIdenticalTo:m];
+    if (i == NSNotFound) return @[];
+    return [self.messages subarrayWithRange:NSMakeRange(i + 1, self.messages.count - i - 1)];
+}
+
+- (void)removeMessages:(NSArray *)list {
+    NSMutableArray *ids = [NSMutableArray array];
+    for (NSDictionary *m in list)
+        if (m[@"turn"]) [ids addObject:m[@"turn"]];
+    if (!ids.count) return;
     NSString *url = [NSString stringWithFormat:@"https://neo.character.ai/turns/%@/remove", self.chatID];
-    NSArray *ids = @[m[@"turn"]];
     [self busy:YES];
     BG(^{
         NSString *error = nil;
         id ok = [CAI json:url body:@{@"turn_ids": ids} token:[CAI token] error:&error];
         UI(^{
             [self busy:NO];
-            if (!ok) { alert(error); return; }
-            [self.messages removeObjectIdenticalTo:m];
-            [self.table reloadData];
+            if (!ok) { alert(error); [self load]; return; }
+            for (id m in list) [self.messages removeObjectIdenticalTo:m];
+            [self refresh];
         });
     });
 }
@@ -1444,6 +1465,16 @@ static NSMutableArray *page(NSString *chat, NSString *token, NSString **next, NS
     else if ([choice isEqual:@"Previous version"]) [self showVersion:-1 of:m];
     else if ([choice isEqual:@"Next version"]) [self showVersion:1 of:m];
     else if ([choice isEqual:@"Edit"]) [self edit:m];
+    else if ([choice isEqual:@"Rewind to here"]) {
+        NSUInteger n = [self after:m].count;
+        if (!n) return;
+        UIActionSheet *sure = [[UIActionSheet alloc]
+            initWithTitle:[NSString stringWithFormat:@"Delete the %lu message%@ after this one? This cannot be undone.",
+                           (unsigned long)n, n > 1 ? @"s" : @""]
+            delegate:self cancelButtonTitle:@"Cancel" destructiveButtonTitle:@"Rewind" otherButtonTitles:nil];
+        sure.tag = 3;
+        dispatch_async(dispatch_get_main_queue(), ^{ [sure showInView:self.view]; });
+    }
     else if ([choice isEqual:@"Delete"]) {
         UIActionSheet *sure = [[UIActionSheet alloc] initWithTitle:@"Delete this message?" delegate:self
             cancelButtonTitle:@"Cancel" destructiveButtonTitle:@"Delete message" otherButtonTitles:nil];
@@ -1468,7 +1499,11 @@ static NSMutableArray *page(NSString *chat, NSString *token, NSString **next, NS
     if (index < 0 || index == sheet.cancelButtonIndex) return;
     NSString *choice = [sheet buttonTitleAtIndex:index];
     if (sheet.tag == 1) { [self messageChoice:choice]; return; }
-    if (sheet.tag == 2) { if (self.button.enabled) [self remove:self.target]; return; }
+    if (sheet.tag > 1) {
+        if (self.button.enabled && self.target)
+            [self removeMessages:sheet.tag == 3 ? [self after:self.target] : @[self.target]];
+        return;
+    }
     if ([choice isEqual:@"New chat"]) {
         if (!self.button.enabled) { alert(@"Wait for the answer to finish."); return; }
         startChat(self, self.characterID, self.title, self.avatar);

@@ -35,7 +35,7 @@ for name in ("Icon.png", "Icon@2x.png", "Icon-60@2x.png"):  # drawn by assets/ma
 png(app + "/Default-568h@2x.png", 640, 1136, lambda x, y: (255, 255, 255))
 plistlib.dump({"CFBundleExecutable": "OldChat", "CFBundleIdentifier": "local.oldchat",
     "CFBundleName": "OldChat", "CFBundleDisplayName": "OldChat", "CFBundlePackageType": "APPL",
-    "CFBundleShortVersionString": "0.15", "CFBundleVersion": "15",
+    "CFBundleShortVersionString": "0.16", "CFBundleVersion": "16",
     "UIStatusBarStyle": "UIStatusBarStyleLightContent", "UIViewControllerBasedStatusBarAppearance": False, "MinimumOSVersion": "6.0",
     "CFBundleSupportedPlatforms": ["iPhoneOS"], "UIDeviceFamily": [1], "LSRequiresIPhoneOS": True,
     "CFBundleIconFiles": ["Icon.png", "Icon@2x.png", "Icon-60@2x.png"],
@@ -46,7 +46,7 @@ subprocess.check_call("cd build && zip -qr ../build/OldChat.ipa Payload", shell=
 os.makedirs("build/deb/Applications")
 os.makedirs("build/deb/DEBIAN")
 shutil.copytree(app, "build/deb/Applications/OldChat.app")
-open("build/deb/DEBIAN/control", "w").write("Package: local.oldchat\nName: OldChat\nVersion: 0.15\n"
+open("build/deb/DEBIAN/control", "w").write("Package: local.oldchat\nName: OldChat\nVersion: 0.16\n"
     "Architecture: iphoneos-arm\nConflicts: local.vieuxchat\nReplaces: local.vieuxchat\nMaintainer: OldChat contributors\nSection: Social_Networking\n"
     "Depends: firmware (>= 6.0)\nDescription: Unofficial Character.AI client for old iPhones\n")
 for name in ("postinst", "postrm"):
