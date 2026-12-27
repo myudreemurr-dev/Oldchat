@@ -181,10 +181,24 @@ static UIImage *decode(NSData *data) {
     NSURL *url = [NSURL URLWithString:
         [@"https://characterai.io/i/80/static/avatars/" stringByAppendingFormat:@"%@?anim=0", path ?: @""]];
     [queue addOperationWithBlock:^{
-        /* public picture: the token is not sent */
-        NSData *data = [NSURLConnection sendSynchronousRequest:[NSURLRequest requestWithURL:url]
-                                             returningResponse:NULL error:NULL];
+        /* kept on the phone after the first download */
+        NSString *folder = [[NSSearchPathForDirectoriesInDomains(NSCachesDirectory, NSUserDomainMask, YES)
+            firstObject] stringByAppendingPathComponent:@"OldChat-avatars"];
+        NSString *saved = [folder stringByAppendingPathComponent:
+            [file stringByReplacingOccurrencesOfString:@"/" withString:@"_"]];
+        NSData *data = [NSData dataWithContentsOfFile:saved];
         UIImage *raw = decode(data);
+        if (!raw) {
+            /* public picture: the token is not sent */
+            data = [NSURLConnection sendSynchronousRequest:[NSURLRequest requestWithURL:url]
+                                         returningResponse:NULL error:NULL];
+            raw = decode(data);
+            if (raw) {
+                [[NSFileManager defaultManager] createDirectoryAtPath:folder
+                    withIntermediateDirectories:YES attributes:nil error:NULL];
+                [data writeToFile:saved atomically:YES];
+            }
+        }
         if (!raw) return;
         UIImage *round = draw(CGSizeMake(44, 44), ^(CGContextRef c) {
             [[UIBezierPath bezierPathWithRoundedRect:CGRectMake(0, 0, 44, 44) cornerRadius:7] addClip];

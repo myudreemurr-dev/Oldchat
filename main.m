@@ -27,6 +27,32 @@ static NSDictionary *candidate(NSDictionary *turn) {
     return [all lastObject];
 }
 
+/* One message as the chat screen keeps it. "cands" are the versions of a reply. */
+static void setText(NSMutableDictionary *m, NSString *text) {
+    m[@"text"] = text;
+    [m removeObjectForKey:@"rich"]; /* measured again when next shown */
+    [m removeObjectForKey:@"size"];
+}
+static void applyTurn(NSMutableDictionary *m, NSDictionary *turn) {
+    NSDictionary *author = typed(turn[@"author"], [NSDictionary class]);
+    NSDictionary *key = typed(turn[@"turn_key"], [NSDictionary class]);
+    NSMutableArray *cands = m[@"cands"] ?: [NSMutableArray array];
+    for (id c in typed(turn[@"candidates"], [NSArray class])) {
+        NSString *cid = str(typed(c, [NSDictionary class])[@"candidate_id"]);
+        if (!cid.length) continue;
+        NSDictionary *version = @{@"id": cid, @"text": str(c[@"raw_content"])};
+        NSUInteger i = 0;
+        while (i < cands.count && ![cands[i][@"id"] isEqual:cid]) i++;
+        if (i < cands.count) cands[i] = version; else [cands addObject:version];
+    }
+    NSDictionary *shown = candidate(turn);
+    m[@"me"] = @([author[@"is_human"] boolValue]);
+    m[@"cands"] = cands;
+    if (str(key[@"turn_id"]).length) m[@"turn"] = str(key[@"turn_id"]);
+    if (str(shown[@"candidate_id"]).length) m[@"cand"] = str(shown[@"candidate_id"]);
+    setText(m, str(shown[@"raw_content"]));
+}
+
 /* Markdown-like text to what the labels display */
 static NSAttributedString *rich(NSString *raw, CGFloat size, UIColor *color) {
     NSUInteger n = raw.length;
@@ -907,11 +933,49 @@ static void showLorebooks(UIViewController *from, NSString *chat) {
 @end
 
 /* ---------- Conversation ---------- */
+/* Full screen editor for one message */
+@interface EditVC : UIViewController
+@property (nonatomic, copy) NSString *text;
+@property (nonatomic, copy) void (^save)(NSString *text);
+@property (nonatomic, strong) UITextView *box;
+@end
+
+@implementation EditVC
+- (void)viewDidLoad {
+    [super viewDidLoad];
+    flatLayout(self);
+    self.title = @"Edit message";
+    self.view.backgroundColor = [UIColor whiteColor];
+    CGRect b = self.view.bounds;
+    /* the top half stays above the keyboard */
+    self.box = [[UITextView alloc] initWithFrame:CGRectMake(0, 0, b.size.width, b.size.height - 216)];
+    self.box.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+    self.box.font = [UIFont systemFontOfSize:15];
+    self.box.text = self.text;
+    [self.view addSubview:self.box];
+    self.navigationItem.rightBarButtonItem = [[UIBarButtonItem alloc] initWithTitle:@"Save"
+        style:UIBarButtonItemStyleDone target:self action:@selector(done)];
+}
+- (void)viewDidAppear:(BOOL)animated { [super viewDidAppear:animated]; [self.box becomeFirstResponder]; }
+- (void)done {
+    NSString *text = trim(self.box.text);
+    if (!text.length) { alert(@"The message cannot be empty."); return; }
+    [self.box resignFirstResponder];
+    self.save(text);
+    [self.navigationController popViewControllerAnimated:YES];
+}
+@end
+
 @interface ChatVC : UIViewController <UITableViewDataSource, UITableViewDelegate, UITextViewDelegate,
     UIActionSheetDelegate, UIAlertViewDelegate>
 @property (nonatomic, copy) NSString *chatID, *characterID, *avatar;
 @property (nonatomic, strong) UIImage *face;
-@property (nonatomic, strong) NSMutableArray *messages; /* @{me, text} */
+@property (nonatomic, strong) NSMutableArray *messages; /* see applyTurn */
+@property (nonatomic, copy) NSString *older; /* token of the previous page */
+@property (nonatomic, strong) NSMutableDictionary *target; /* message being acted on */
+@property (nonatomic, strong) UILabel *top;
+@property (nonatomic) BOOL fetching;
+@property (nonatomic) NSInteger generation;
 @property (nonatomic, strong) UITableView *table;
 @property (nonatomic, strong) UIView *bar;
 @property (nonatomic, strong) UITextView *field;
@@ -1054,25 +1118,86 @@ static void showLorebooks(UIViewController *from, NSString *chat) {
     [UIApplication sharedApplication].networkActivityIndicatorVisible = busy;
 }
 
+/* One page of turns, oldest first. Blocking. */
+static NSMutableArray *page(NSString *chat, NSString *token, NSString **next, NSString **error) {
+    NSString *url = [NSString stringWithFormat:@"https://neo.character.ai/turns/%@/", chat];
+    if (token.length) url = [url stringByAppendingFormat:@"?next_token=%@", escape(token)];
+    NSDictionary *j = [CAI get:url token:[CAI token] error:error];
+    if (!j) return nil;
+    NSMutableArray *list = [NSMutableArray array];
+    for (id turn in typed(j[@"turns"], [NSArray class])) {
+        if (!typed(turn, [NSDictionary class])) continue;
+        NSMutableDictionary *m = [NSMutableDictionary dictionary];
+        applyTurn(m, turn);
+        [list insertObject:m atIndex:0]; /* the API returns the newest turns first */
+    }
+    *next = list.count ? str(typed(j[@"meta"], [NSDictionary class])[@"next_token"]) : @"";
+    return list;
+}
+
+/* The strip above the oldest message while there is more to fetch */
+- (void)updateTop {
+    if (!self.older.length) { self.table.tableHeaderView = nil; return; }
+    if (!self.top) {
+        self.top = [[UILabel alloc] initWithFrame:CGRectMake(0, 0, self.view.bounds.size.width, 30)];
+        self.top.textAlignment = NSTextAlignmentCenter;
+        self.top.font = [UIFont systemFontOfSize:12];
+        self.top.textColor = [UIColor darkGrayColor];
+        self.top.backgroundColor = [UIColor clearColor];
+    }
+    self.top.text = self.fetching ? @"Loading older messages\u2026" : @"Scroll up for older messages";
+    self.table.tableHeaderView = self.top;
+}
+
 - (void)load {
     [self busy:YES];
-    NSString *url = [NSString stringWithFormat:@"https://neo.character.ai/turns/%@/", self.chatID];
+    NSString *chat = self.chatID;
+    NSInteger generation = ++self.generation;
+    self.fetching = NO;
     BG(^{
-        NSString *error = nil;
-        NSDictionary *j = [CAI get:url token:[CAI token] error:&error];
-        NSMutableArray *list = [NSMutableArray array];
-        for (NSDictionary *turn in typed(j[@"turns"], [NSArray class])) {
-            NSDictionary *author = typed(turn[@"author"], [NSDictionary class]);
-            /* the API returns the newest turns first */
-            [list insertObject:@{@"me": @([author[@"is_human"] boolValue]), @"text": str(candidate(turn)[@"raw_content"])} atIndex:0];
-        }
+        NSString *error = nil, *next = nil;
+        NSMutableArray *list = page(chat, nil, &next, &error);
         UI(^{
             [self busy:NO];
-            if (!j) { alert(error); return; }
+            if (generation != self.generation) return;
+            if (!list) { alert(error); return; }
             self.messages = list;
+            self.older = next;
+            [self updateTop];
             [self refresh];
         });
     });
+}
+
+- (void)loadOlder {
+    if (self.fetching || !self.older.length) return;
+    self.fetching = YES;
+    [self updateTop];
+    NSString *chat = self.chatID, *token = self.older;
+    NSInteger generation = self.generation;
+    BG(^{
+        NSString *error = nil, *next = nil;
+        NSMutableArray *list = page(chat, token, &next, &error);
+        UI(^{
+            if (generation != self.generation) return;
+            self.fetching = NO;
+            if (!list) { [self updateTop]; alert(error); return; }
+            /* keep the message being read where it is */
+            CGFloat before = self.table.contentSize.height, offset = self.table.contentOffset.y;
+            [list addObjectsFromArray:self.messages];
+            self.messages = list;
+            self.older = [next isEqual:token] ? @"" : next;
+            [self updateTop];
+            [self.table reloadData];
+            [self.table layoutIfNeeded];
+            self.table.contentOffset = CGPointMake(0, MAX(0, offset + self.table.contentSize.height - before));
+        });
+    });
+}
+
+- (void)scrollViewDidScroll:(UIScrollView *)v {
+    /* only when a finger did it, not when the app scrolls */
+    if (v == self.table && v.contentOffset.y < 40 && (v.dragging || v.decelerating)) [self loadOlder];
 }
 
 /* With nothing typed, the character goes on by itself */
@@ -1082,9 +1207,12 @@ static void showLorebooks(UIViewController *from, NSString *chat) {
     self.field.text = @"";
     [self layoutBar];
     [self busy:YES];
-    if (text.length) [self.messages addObject:@{@"me": @YES, @"text": text}];
-    NSUInteger answer = self.messages.count;
-    [self.messages addObject:@{@"me": @NO, @"text": @"…"}];
+    NSString *cand = [CAI uuid], *turnID = [CAI uuid];
+    if (text.length)
+        [self.messages addObject:[@{@"me": @YES, @"text": text, @"turn": turnID, @"cand": cand,
+            @"cands": [NSMutableArray arrayWithObject:@{@"id": cand, @"text": text}]} mutableCopy]];
+    NSMutableDictionary *answer = [@{@"me": @NO, @"text": @"…"} mutableCopy];
+    [self.messages addObject:answer];
     [self refresh];
 
     NSMutableDictionary *notes = [NSMutableDictionary dictionary];
@@ -1093,7 +1221,6 @@ static void showLorebooks(UIViewController *from, NSString *chat) {
                          @"not_inaccurate not_interesting not_long not_out_of_character not_repetitive "
                          @"not_short out_of_character repetitive short" componentsSeparatedByString:@" "])
         notes[k] = @0;
-    NSString *cand = [CAI uuid];
     NSDictionary *command = !text.length ? @{
         @"command": @"generate_turn", @"origin_id": @"web-next", @"request_id": [CAI uuid],
         @"payload": @{@"chat_type": @"TYPE_ONE_ON_ONE", @"chat_id": self.chatID,
@@ -1106,7 +1233,7 @@ static void showLorebooks(UIViewController *from, NSString *chat) {
                 @"author": @{@"author_id": [CAI accountID], @"is_human": @YES, @"name": @""},
                 @"candidates": @[@{@"candidate_id": cand, @"raw_content": text}],
                 @"primary_candidate_id": cand,
-                @"turn_key": @{@"chat_id": self.chatID, @"turn_id": [CAI uuid]}}}};
+                @"turn_key": @{@"chat_id": self.chatID, @"turn_id": turnID}}}};
     BG(^{
         NSString *error = nil;
         BOOL ok = [CAI command:command error:&error handler:^BOOL(NSDictionary *reply) {
@@ -1115,10 +1242,8 @@ static void showLorebooks(UIViewController *from, NSString *chat) {
             NSDictionary *turn = typed(reply[@"turn"], [NSDictionary class]);
             NSDictionary *author = typed(turn[@"author"], [NSDictionary class]);
             if (!turn || [author[@"is_human"] boolValue]) return NO;
-            NSDictionary *c = candidate(turn);
-            NSDictionary *m = @{@"me": @NO, @"text": str(c[@"raw_content"])};
-            UI(^{ self.messages[answer] = m; [self refresh]; });
-            return [c[@"is_final"] boolValue];
+            UI(^{ applyTurn(answer, turn); [self refresh]; });
+            return [candidate(turn)[@"is_final"] boolValue];
         }];
         UI(^{
             [self busy:NO];
@@ -1132,13 +1257,21 @@ static void showLorebooks(UIViewController *from, NSString *chat) {
     });
 }
 
+/* Parsing and measuring are slow on a 4s: done once per message */
 - (NSAttributedString *)text:(NSInteger)row {
-    return rich(str(self.messages[row][@"text"]), 15, [UIColor blackColor]);
+    NSMutableDictionary *m = self.messages[row];
+    if (!m[@"rich"]) m[@"rich"] = rich(str(m[@"text"]), 15, [UIColor blackColor]);
+    return m[@"rich"];
 }
 - (CGSize)textSize:(NSInteger)row width:(CGFloat)width {
+    NSMutableDictionary *m = self.messages[row];
+    if (m[@"size"] && [m[@"width"] floatValue] == width) return [m[@"size"] CGSizeValue];
     CGSize size = [[self text:row] boundingRectWithSize:CGSizeMake(width - 126, 100000)
         options:NSStringDrawingUsesLineFragmentOrigin | NSStringDrawingUsesFontLeading context:nil].size;
-    return CGSizeMake(MAX(ceilf(size.width) + 1, 20), MAX(ceilf(size.height) + 1, 18));
+    size = CGSizeMake(MAX(ceilf(size.width) + 1, 20), MAX(ceilf(size.height) + 1, 18));
+    m[@"size"] = [NSValue valueWithCGSize:size];
+    m[@"width"] = @(width);
+    return size;
 }
 - (NSInteger)tableView:(UITableView *)t numberOfRowsInSection:(NSInteger)s { return self.messages.count; }
 - (CGFloat)tableView:(UITableView *)t heightForRowAtIndexPath:(NSIndexPath *)p {
@@ -1177,9 +1310,147 @@ static void showLorebooks(UIViewController *from, NSString *chat) {
     face.frame = CGRectMake(5, MAX(size.height + 24, 44) - 39, 36, 36);
     return cell;
 }
-/* Tapping a message copies it */
+/* ---- Actions on one message ---- */
 - (void)tableView:(UITableView *)t didSelectRowAtIndexPath:(NSIndexPath *)p {
-    [UIPasteboard generalPasteboard].string = self.messages[p.row][@"text"];
+    [self.field resignFirstResponder];
+    NSMutableDictionary *m = self.messages[p.row];
+    self.target = m;
+    NSArray *cands = m[@"cands"];
+    BOOL free = self.button.enabled && m[@"turn"] != nil;
+    BOOL reply = free && ![m[@"me"] boolValue] && m == [self.messages lastObject]
+        && (p.row > 0 || self.older.length); /* the greeting cannot be redone */
+    NSString *title = nil;
+    UIActionSheet *sheet = [[UIActionSheet alloc] init];
+    sheet.delegate = self;
+    sheet.tag = 1;
+    [sheet addButtonWithTitle:@"Copy"];
+    if (reply) [sheet addButtonWithTitle:@"Regenerate"];
+    if (free && m == [self.messages lastObject] && cands.count > 1) {
+        NSUInteger i = [self versionOf:m];
+        title = [NSString stringWithFormat:@"Version %lu of %lu", (unsigned long)i + 1, (unsigned long)cands.count];
+        if (i > 0) [sheet addButtonWithTitle:@"Previous version"];
+        if (i + 1 < cands.count) [sheet addButtonWithTitle:@"Next version"];
+    }
+    if (free && m[@"cand"]) [sheet addButtonWithTitle:@"Edit"];
+    if (free) sheet.destructiveButtonIndex = [sheet addButtonWithTitle:@"Delete"];
+    sheet.cancelButtonIndex = [sheet addButtonWithTitle:@"Cancel"];
+    sheet.title = title;
+    [sheet showInView:self.view];
+}
+
+- (NSUInteger)versionOf:(NSDictionary *)m {
+    NSArray *cands = m[@"cands"];
+    for (NSUInteger i = 0; i < cands.count; i++)
+        if ([cands[i][@"id"] isEqual:m[@"cand"]]) return i;
+    return 0;
+}
+
+/* Runs a command; on failure shows why and reloads what the server has */
+- (void)run:(NSDictionary *)command handler:(BOOL (^)(NSDictionary *))handler {
+    [self busy:YES];
+    BG(^{
+        NSString *error = nil;
+        BOOL ok = [CAI command:command error:&error handler:handler];
+        UI(^{
+            [self busy:NO];
+            if (!ok) { alert(error); [self load]; }
+        });
+    });
+}
+
+- (NSDictionary *)keyOf:(NSDictionary *)m { return @{@"chat_id": self.chatID, @"turn_id": m[@"turn"]}; }
+
+- (void)regenerate:(NSMutableDictionary *)m {
+    NSMutableDictionary *notes = [NSMutableDictionary dictionary];
+    for (NSString *k in [@"bad_memory boring ends_chat_early funny helpful inaccurate interesting long "
+                         @"not_bad_memory not_boring not_ends_chat_early not_funny not_helpful "
+                         @"not_inaccurate not_interesting not_long not_out_of_character not_repetitive "
+                         @"not_short out_of_character repetitive short" componentsSeparatedByString:@" "])
+        notes[k] = @0;
+    setText(m, @"\u2026");
+    [self refresh];
+    [self run:@{@"command": @"generate_turn_candidate", @"origin_id": @"web-next", @"request_id": [CAI uuid],
+        @"payload": @{@"character_id": self.characterID, @"previous_annotations": notes,
+            @"selected_language": @"", @"tts_enabled": @NO, @"user_name": @"", @"turn_key": [self keyOf:m]}}
+      handler:^BOOL(NSDictionary *answer) {
+        NSString *name = answer[@"command"];
+        if (![name isEqual:@"add_turn"] && ![name isEqual:@"update_turn"]) return NO;
+        NSDictionary *turn = typed(answer[@"turn"], [NSDictionary class]);
+        if (!turn) return NO;
+        /* the new version is the one still being written or just finished */
+        NSDictionary *fresh = [typed(turn[@"candidates"], [NSArray class]) lastObject];
+        NSMutableDictionary *seen = [turn mutableCopy];
+        if (str(fresh[@"candidate_id"]).length) seen[@"primary_candidate_id"] = fresh[@"candidate_id"];
+        UI(^{ applyTurn(m, seen); [self refresh]; });
+        return [fresh[@"is_final"] boolValue];
+    }];
+}
+
+- (void)showVersion:(NSInteger)step of:(NSMutableDictionary *)m {
+    NSArray *cands = m[@"cands"];
+    NSInteger i = (NSInteger)[self versionOf:m] + step;
+    if (i < 0 || i >= (NSInteger)cands.count) return;
+    m[@"cand"] = cands[i][@"id"];
+    setText(m, cands[i][@"text"]);
+    [self refresh];
+    /* tell the server, so the chat goes on from this one */
+    [self run:@{@"command": @"update_primary_candidate", @"origin_id": @"web-next",
+                @"payload": @{@"candidate_id": m[@"cand"], @"turn_key": [self keyOf:m]}}
+      handler:^BOOL(NSDictionary *answer) { return [answer[@"command"] isEqual:@"ok"]; }];
+}
+
+- (void)edit:(NSMutableDictionary *)m {
+    EditVC *editor = [[EditVC alloc] init];
+    editor.text = m[@"text"];
+    __weak ChatVC *me = self;
+    editor.save = ^(NSString *text) {
+        NSDictionary *command = @{@"command": @"edit_turn_candidate", @"origin_id": @"web-next",
+            @"request_id": [CAI uuid], @"payload": @{@"turn_key": [me keyOf:m],
+                @"current_candidate_id": m[@"cand"], @"new_candidate_raw_content": text}};
+        setText(m, text);
+        [me.table reloadData];
+        [me run:command handler:^BOOL(NSDictionary *answer) {
+            if (![answer[@"command"] isEqual:@"update_turn"]) return NO;
+            NSDictionary *turn = typed(answer[@"turn"], [NSDictionary class]);
+            if (turn) UI(^{ applyTurn(m, turn); [me.table reloadData]; });
+            return YES;
+        }];
+    };
+    [self.navigationController pushViewController:editor animated:YES];
+}
+
+- (void)remove:(NSMutableDictionary *)m {
+    NSString *url = [NSString stringWithFormat:@"https://neo.character.ai/turns/%@/remove", self.chatID];
+    NSArray *ids = @[m[@"turn"]];
+    [self busy:YES];
+    BG(^{
+        NSString *error = nil;
+        id ok = [CAI json:url body:@{@"turn_ids": ids} token:[CAI token] error:&error];
+        UI(^{
+            [self busy:NO];
+            if (!ok) { alert(error); return; }
+            [self.messages removeObjectIdenticalTo:m];
+            [self.table reloadData];
+        });
+    });
+}
+
+- (void)messageChoice:(NSString *)choice {
+    NSMutableDictionary *m = self.target;
+    if (!m) return;
+    if ([choice isEqual:@"Copy"]) { [UIPasteboard generalPasteboard].string = m[@"text"]; return; }
+    if (!self.button.enabled) return;
+    if ([choice isEqual:@"Regenerate"]) [self regenerate:m];
+    else if ([choice isEqual:@"Previous version"]) [self showVersion:-1 of:m];
+    else if ([choice isEqual:@"Next version"]) [self showVersion:1 of:m];
+    else if ([choice isEqual:@"Edit"]) [self edit:m];
+    else if ([choice isEqual:@"Delete"]) {
+        UIActionSheet *sure = [[UIActionSheet alloc] initWithTitle:@"Delete this message?" delegate:self
+            cancelButtonTitle:@"Cancel" destructiveButtonTitle:@"Delete message" otherButtonTitles:nil];
+        sure.tag = 2;
+        /* the first sheet must be gone before the next one shows */
+        dispatch_async(dispatch_get_main_queue(), ^{ [sure showInView:self.view]; });
+    }
 }
 
 - (void)menu {
@@ -1196,6 +1467,8 @@ static void showLorebooks(UIViewController *from, NSString *chat) {
 - (void)actionSheet:(UIActionSheet *)sheet clickedButtonAtIndex:(NSInteger)index {
     if (index < 0 || index == sheet.cancelButtonIndex) return;
     NSString *choice = [sheet buttonTitleAtIndex:index];
+    if (sheet.tag == 1) { [self messageChoice:choice]; return; }
+    if (sheet.tag == 2) { if (self.button.enabled) [self remove:self.target]; return; }
     if ([choice isEqual:@"New chat"]) {
         if (!self.button.enabled) { alert(@"Wait for the answer to finish."); return; }
         startChat(self, self.characterID, self.title, self.avatar);
@@ -1257,12 +1530,22 @@ static BOOL isChatVC(UIViewController *vc) { return [vc isKindOfClass:[ChatVC cl
 @end
 
 @implementation ChatsVC
+static NSString *chatsFile(void) {
+    return [[NSSearchPathForDirectoriesInDomains(NSCachesDirectory, NSUserDomainMask, YES) firstObject]
+        stringByAppendingPathComponent:@"OldChat-chats.json"];
+}
 - (void)viewDidLoad {
     [super viewDidLoad];
     self.title = @"Chats";
     self.tableView.rowHeight = 60;
     self.refreshControl = [[UIRefreshControl alloc] init];
     [self.refreshControl addTarget:self action:@selector(load) forControlEvents:UIControlEventValueChanged];
+    /* show the last list at once, then refresh it */
+    NSData *data = [NSData dataWithContentsOfFile:chatsFile()];
+    NSDictionary *saved = data ? typed([NSJSONSerialization JSONObjectWithData:data options:0 error:NULL],
+                                       [NSDictionary class]) : nil;
+    if ([CAI token] && [str(saved[@"account"]) isEqual:str([CAI accountID])])
+        self.chats = typed(saved[@"chats"], [NSArray class]);
 }
 
 - (void)viewDidAppear:(BOOL)animated {
@@ -1283,6 +1566,9 @@ static BOOL isChatVC(UIViewController *vc) { return [vc isKindOfClass:[ChatVC cl
             [self.refreshControl endRefreshing];
             if (!j) { alert(error); return; }
             self.chats = typed(j[@"chats"], [NSArray class]);
+            NSData *keep = self.chats ? [NSJSONSerialization dataWithJSONObject:
+                @{@"account": str([CAI accountID]), @"chats": self.chats} options:0 error:NULL] : nil;
+            [keep writeToFile:chatsFile() atomically:YES];
             [self.tableView reloadData];
         });
     });
