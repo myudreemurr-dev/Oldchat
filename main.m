@@ -1737,6 +1737,13 @@ static NSString *sha256(NSData *data) {
 @property (nonatomic, strong) NSDictionary *update; /* release asset */
 @property (nonatomic, strong) UIDocumentInteractionController *opener;
 @property (nonatomic) BOOL checking;
+/* download in progress */
+@property (nonatomic, strong) NSURLConnection *connection;
+@property (nonatomic, strong) NSMutableData *received;
+@property (nonatomic, strong) UIView *shade;
+@property (nonatomic, strong) UIProgressView *progress;
+@property (nonatomic, strong) UILabel *amount;
+@property (nonatomic, copy) NSString *file; /* verified download */
 @property (nonatomic, strong) UITextField *name, *username;
 @property (nonatomic, strong) UITextView *bio;
 @property (nonatomic, copy) NSString *avatar, *avatarType, *savedUsername, *loadedToken;
@@ -1918,52 +1925,147 @@ static NSString *sha256(NSData *data) {
             self.checking = NO;
             [UIApplication sharedApplication].networkActivityIndicatorVisible = NO;
             if (!latest.length) { alert(error ?: @"No release found."); return; }
-            if ([latest compare:version() options:NSNumericSearch] != NSOrderedDescending) {
+            NSComparisonResult order = [latest compare:version() options:NSNumericSearch];
+            if (order == NSOrderedAscending || (order == NSOrderedSame && !asset)) {
                 alert([NSString stringWithFormat:@"You have %@. Latest release: %@ (%@). Nothing to update.",
                        version(), latest, date]);
                 return;
             }
             if (!asset) { alert(@"The new release has no file for this install."); return; }
             self.update = asset;
-            [[[UIAlertView alloc] initWithTitle:[@"OldChat " stringByAppendingString:latest]
-                message:[@"Released " stringByAppendingString:date] delegate:self
-                cancelButtonTitle:@"Later" otherButtonTitles:@"Download", nil] show];
+            BOOL same = order == NSOrderedSame;
+            UIAlertView *ask = [[UIAlertView alloc]
+                initWithTitle:same ? @"You are up to date" : [@"OldChat " stringByAppendingString:latest]
+                message:[NSString stringWithFormat:@"%@ released %@", latest, date] delegate:self
+                cancelButtonTitle:same ? @"OK" : @"Later"
+                otherButtonTitles:same ? @"Download again" : @"Download", nil];
+            ask.tag = 1;
+            [ask show];
         });
     });
 }
 
 - (void)alertView:(UIAlertView *)a clickedButtonAtIndex:(NSInteger)index {
-    if (index == a.cancelButtonIndex || !self.update || self.checking) return;
+    if (index == a.cancelButtonIndex) return;
+    if (a.tag == 1) { [self download]; return; }
+    /* tag 2: the file is ready */
+    if ([[a buttonTitleAtIndex:index] isEqual:@"Open in Filza"]) {
+        NSURL *url = [NSURL URLWithString:[@"filza://view" stringByAppendingString:
+            [self.file stringByAddingPercentEscapesUsingEncoding:NSUTF8StringEncoding]]];
+        if (![[UIApplication sharedApplication] openURL:url])
+            alert([@"Filza did not open. The file is here:\n" stringByAppendingString:self.file]);
+    } else {
+        self.opener = [UIDocumentInteractionController interactionControllerWithURL:
+            [NSURL fileURLWithPath:self.file]];
+        if (![self.opener presentOpenInMenuFromRect:self.view.bounds inView:self.view animated:YES])
+            alert([@"No app can take it. The file is here:\n" stringByAppendingString:self.file]);
+    }
+}
+
+/* Dimmed screen with a progress bar and Cancel */
+- (void)showProgress {
+    UIWindow *window = self.view.window;
+    self.shade = [[UIView alloc] initWithFrame:window.bounds];
+    self.shade.backgroundColor = [UIColor colorWithWhite:0 alpha:0.6];
+    UIView *box = [[UIView alloc] initWithFrame:CGRectMake((window.bounds.size.width - 280) / 2,
+        (window.bounds.size.height - 140) / 2, 280, 140)];
+    box.backgroundColor = [UIColor whiteColor];
+    box.layer.cornerRadius = 10;
+    self.amount = [[UILabel alloc] initWithFrame:CGRectMake(10, 14, 260, 22)];
+    self.amount.textAlignment = NSTextAlignmentCenter;
+    self.amount.font = [UIFont boldSystemFontOfSize:15];
+    self.amount.backgroundColor = [UIColor clearColor];
+    self.amount.text = @"Connecting…";
+    self.progress = [[UIProgressView alloc] initWithProgressViewStyle:UIProgressViewStyleDefault];
+    self.progress.frame = CGRectMake(20, 55, 240, 10);
+    UIButton *cancel = [UIButton buttonWithType:UIButtonTypeRoundedRect];
+    cancel.frame = CGRectMake(70, 86, 140, 40);
+    [cancel setTitle:@"Cancel" forState:UIControlStateNormal];
+    [cancel addTarget:self action:@selector(cancelDownload) forControlEvents:UIControlEventTouchUpInside];
+    [box addSubview:self.amount];
+    [box addSubview:self.progress];
+    [box addSubview:cancel];
+    [self.shade addSubview:box];
+    [window addSubview:self.shade];
+}
+
+- (void)endDownload {
+    [self.shade removeFromSuperview];
+    self.shade = nil;
+    self.connection = nil;
+    self.received = nil;
+    self.checking = NO;
+    [UIApplication sharedApplication].networkActivityIndicatorVisible = NO;
+}
+
+- (void)cancelDownload {
+    [self.connection cancel];
+    [self endDownload];
+}
+
+- (void)download {
+    NSString *url = str(self.update[@"browser_download_url"]);
+    if (self.checking || ![url hasPrefix:@"https://github.com/myudreemurr-dev/"]) return;
     self.checking = YES;
     [UIApplication sharedApplication].networkActivityIndicatorVisible = YES;
-    NSString *url = str(self.update[@"browser_download_url"]), *digest = str(self.update[@"digest"]);
-    NSString *name = [str(self.update[@"name"]) lastPathComponent];
-    BG(^{
-        NSString *error = nil, *path = nil;
-        NSData *file = [url hasPrefix:@"https://github.com/myudreemurr-dev/"]
-            ? [CAI publicData:url error:&error] : nil;
-        if (file) {
-            /* the file must be exactly the one GitHub lists */
-            if (![[@"sha256:" stringByAppendingString:sha256(file)] isEqual:digest]) {
-                error = @"The download does not match its SHA-256. Nothing was saved.";
-            } else {
-                NSString *folder = [NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES)
-                                    firstObject];
-                path = [folder stringByAppendingPathComponent:name];
-                [[NSFileManager defaultManager] createDirectoryAtPath:folder withIntermediateDirectories:YES
-                                                           attributes:nil error:NULL];
-                if (![file writeToFile:path atomically:YES]) { path = nil; error = @"Could not save the file."; }
-            }
-        }
-        UI(^{
-            self.checking = NO;
-            [UIApplication sharedApplication].networkActivityIndicatorVisible = NO;
-            if (!path) { alert(error ?: @"Download failed."); return; }
-            self.opener = [UIDocumentInteractionController interactionControllerWithURL:[NSURL fileURLWithPath:path]];
-            if (![self.opener presentOpenInMenuFromRect:self.view.bounds inView:self.view.window animated:YES])
-                alert([@"Verified and saved. Open it with Filza:\n" stringByAppendingString:path]);
-        });
-    });
+    [self showProgress];
+    self.received = [NSMutableData data];
+    /* public file: no token goes to GitHub */
+    NSMutableURLRequest *req = [NSMutableURLRequest requestWithURL:[NSURL URLWithString:url]
+        cachePolicy:NSURLRequestReloadIgnoringLocalCacheData timeoutInterval:60];
+    [req setValue:@"OldChat" forHTTPHeaderField:@"User-Agent"];
+    self.connection = [[NSURLConnection alloc] initWithRequest:req delegate:self];
+}
+
+- (void)connection:(NSURLConnection *)c didReceiveResponse:(NSURLResponse *)response {
+    if (c != self.connection) return;
+    NSInteger status = [(NSHTTPURLResponse *)response statusCode];
+    if (status != 200) {
+        [self cancelDownload];
+        alert([NSString stringWithFormat:@"Download failed (HTTP %ld).", (long)status]);
+        return;
+    }
+    self.received.length = 0;
+}
+
+- (void)connection:(NSURLConnection *)c didReceiveData:(NSData *)data {
+    if (c != self.connection) return;
+    [self.received appendData:data];
+    double total = [self.update[@"size"] doubleValue], done = self.received.length;
+    if (total > 0) {
+        self.progress.progress = MIN(1, done / total);
+        self.amount.text = [NSString stringWithFormat:@"%.0f of %.0f KB", done / 1024, total / 1024];
+    } else {
+        self.amount.text = [NSString stringWithFormat:@"%.0f KB", done / 1024];
+    }
+}
+
+- (void)connection:(NSURLConnection *)c didFailWithError:(NSError *)error {
+    if (c != self.connection) return;
+    [self endDownload];
+    alert([NSString stringWithFormat:@"Download failed: %@", error.localizedDescription]);
+}
+
+- (void)connectionDidFinishLoading:(NSURLConnection *)c {
+    if (c != self.connection) return;
+    NSData *data = self.received;
+    NSString *digest = str(self.update[@"digest"]), *name = [str(self.update[@"name"]) lastPathComponent];
+    [self endDownload];
+    /* the file must be exactly the one GitHub lists */
+    if (![[@"sha256:" stringByAppendingString:sha256(data)] isEqual:digest]) {
+        alert(@"The download does not match its SHA-256. Nothing was saved.");
+        return;
+    }
+    NSString *folder = [NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES) firstObject];
+    NSString *path = [folder stringByAppendingPathComponent:name];
+    [[NSFileManager defaultManager] createDirectoryAtPath:folder withIntermediateDirectories:YES
+                                               attributes:nil error:NULL];
+    if (![data writeToFile:path atomically:YES]) { alert(@"Could not save the file."); return; }
+    self.file = path;
+    UIAlertView *ready = [[UIAlertView alloc] initWithTitle:@"Downloaded and verified" message:path
+        delegate:self cancelButtonTitle:@"Later" otherButtonTitles:@"Open in Filza", @"Other app…", nil];
+    ready.tag = 2;
+    [ready show];
 }
 @end
 
