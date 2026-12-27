@@ -1,4 +1,6 @@
 #import <UIKit/UIKit.h>
+#import <QuartzCore/QuartzCore.h>
+#import <CommonCrypto/CommonDigest.h>
 #import "CAI.h"
 #import "Skin.h"
 #include "md.h"
@@ -14,6 +16,9 @@ static void alert(NSString *message) {
 /* A JSON value, only if it has the expected type */
 static id typed(id value, Class c) { return [value isKindOfClass:c] ? value : nil; }
 static NSString *str(id v) { return typed(v, [NSString class]) ?: @""; }
+static NSString *trim(NSString *s) {
+    return [s stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+}
 
 static NSDictionary *candidate(NSDictionary *turn) {
     NSArray *all = typed(turn[@"candidates"], [NSArray class]);
@@ -56,6 +61,9 @@ static void flatLayout(UIViewController *vc) {
         [vc setValue:@0 forKey:@"edgesForExtendedLayout"];
 }
 
+static void showCharacter(UIViewController *from, NSString *cid, NSString *name, NSString *avatar,
+                          NSDictionary *info);
+
 /* ---------- Token ---------- */
 @interface SetupVC : UIViewController <UITextFieldDelegate>
 @property (nonatomic, strong) UITextField *field;
@@ -63,6 +71,7 @@ static void flatLayout(UIViewController *vc) {
 @end
 
 @implementation SetupVC
+- (void)close { [self dismissViewControllerAnimated:YES completion:nil]; }
 - (void)viewDidLoad {
     [super viewDidLoad];
     flatLayout(self);
@@ -112,14 +121,803 @@ static void flatLayout(UIViewController *vc) {
 }
 @end
 
+/* ---------- Shared by the screens ---------- */
+
+static void askToken(UIViewController *from, void (^then)(void)) {
+    SetupVC *setup = [[SetupVC alloc] init];
+    __weak UIViewController *weak = from;
+    setup.done = ^{ [weak dismissViewControllerAnimated:YES completion:nil]; then(); };
+    if ([CAI token])
+        setup.navigationItem.leftBarButtonItem = [[UIBarButtonItem alloc]
+            initWithTitle:@"Cancel" style:UIBarButtonItemStyleBordered target:setup action:@selector(close)];
+    [from presentViewController:[[UINavigationController alloc] initWithRootViewController:setup]
+                       animated:YES completion:nil];
+}
+
+@class ChatVC;
+static UIViewController *newChatVC(NSString *chat, NSString *character, NSString *name, NSString *avatar);
+static BOOL isChatVC(UIViewController *vc);
+
+static void openChat(UIViewController *from, NSString *chat, NSString *character, NSString *name,
+                     NSString *avatar) {
+    /* the new conversation replaces the one already open, with the screens above it */
+    NSMutableArray *stack = [NSMutableArray array];
+    for (UIViewController *v in from.navigationController.viewControllers) {
+        if (isChatVC(v)) break;
+        [stack addObject:v];
+    }
+    [stack addObject:newChatVC(chat, character, name, avatar)];
+    [from.navigationController setViewControllers:stack animated:YES];
+}
+
+static void startChat(UIViewController *from, NSString *cid, NSString *known, NSString *avatar) {
+    NSString *chat = [CAI uuid];
+    NSDictionary *command = @{
+        @"command": @"create_chat", @"request_id": [CAI uuid],
+        @"payload": @{@"with_greeting": @YES, @"chat": @{
+            @"chat_id": chat, @"creator_id": [CAI accountID] ?: @"", @"visibility": @"VISIBILITY_PRIVATE",
+            @"character_id": cid, @"type": @"TYPE_ONE_ON_ONE"}}};
+    from.view.userInteractionEnabled = NO;
+    [UIApplication sharedApplication].networkActivityIndicatorVisible = YES;
+    BG(^{
+        NSString *error = nil;
+        __block NSString *name = known.length ? known : @"Chat";
+        BOOL ok = [CAI command:command error:&error handler:^BOOL(NSDictionary *reply) {
+            if (![reply[@"command"] isEqual:@"add_turn"]) return NO; /* greeting */
+            NSDictionary *turn = typed(reply[@"turn"], [NSDictionary class]);
+            NSString *who = str(typed(turn[@"author"], [NSDictionary class])[@"name"]);
+            if (who.length) name = who;
+            return YES;
+        }];
+        UI(^{
+            from.view.userInteractionEnabled = YES;
+            [UIApplication sharedApplication].networkActivityIndicatorVisible = NO;
+            if (ok) openChat(from, chat, cid, name, avatar); else alert(error);
+        });
+    });
+}
+
+/* Cell with an avatar */
+static UITableViewCell *personCell(UITableView *t, NSString *title, NSString *detail, NSString *avatar) {
+    UITableViewCell *cell = [t dequeueReusableCellWithIdentifier:@"c"];
+    if (!cell) {
+        cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle reuseIdentifier:@"c"];
+        cell.textLabel.font = [UIFont boldSystemFontOfSize:17];
+        cell.detailTextLabel.numberOfLines = 2;
+        cell.detailTextLabel.font = [UIFont systemFontOfSize:12];
+        cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+    }
+    cell.textLabel.text = title;
+    cell.detailTextLabel.text = detail;
+    cell.imageView.image = [Skin avatarPlaceholder];
+    cell.tag++; /* do not apply the picture of a recycled row */
+    NSInteger tag = cell.tag;
+    __weak UITableViewCell *weak = cell;
+    [Skin avatar:avatar done:^(UIImage *image) {
+        if (weak.tag == tag) { weak.imageView.image = image; [weak setNeedsLayout]; }
+    }];
+    return cell;
+}
+
+static void showCharacter(UIViewController *from, NSString *cid, NSString *name, NSString *avatar,
+                          NSDictionary *info);
+
+static NSString *escape(NSString *s) {
+    return CFBridgingRelease(CFURLCreateStringByAddingPercentEscapes(NULL, (__bridge CFStringRef)s, NULL,
+        CFSTR("!*'();:@&=+$,/?%#[]{}\"<>\\^`| "), kCFStringEncodingUTF8));
+}
+
+/* ---------- Profiles ---------- */
+
+static NSString *count(id v) { return [v respondsToSelector:@selector(longLongValue)]
+    ? [NSString stringWithFormat:@"%lld", [v longLongValue]] : nil; }
+
+/* Grouped cell holding any amount of text */
+static UITableViewCell *textCell(UITableView *t, NSString *text) {
+    UITableViewCell *cell = [t dequeueReusableCellWithIdentifier:@"t"];
+    if (!cell) {
+        cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:@"t"];
+        cell.textLabel.numberOfLines = 0;
+        cell.textLabel.font = [UIFont systemFontOfSize:14];
+        cell.selectionStyle = UITableViewCellSelectionStyleNone;
+    }
+    cell.textLabel.text = text;
+    return cell;
+}
+static CGFloat textHeight(UITableView *t, NSString *text) {
+    CGSize size = [text sizeWithFont:[UIFont systemFontOfSize:14]
+        constrainedToSize:CGSizeMake(t.bounds.size.width - 40, 100000) lineBreakMode:NSLineBreakByWordWrapping];
+    return MAX(44, ceilf(size.height) + 22);
+}
+static UITableViewCell *buttonCell(UITableView *t, NSString *title) {
+    UITableViewCell *cell = [t dequeueReusableCellWithIdentifier:@"b"];
+    if (!cell) {
+        cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:@"b"];
+        cell.textLabel.font = [UIFont boldSystemFontOfSize:16];
+        cell.textLabel.textAlignment = NSTextAlignmentCenter;
+    }
+    cell.textLabel.text = title;
+    return cell;
+}
+
+/* Picture, name and one line, above a profile */
+static UIView *profileHeader(CGFloat width, NSString *name, NSString *detail, NSString *avatar) {
+    UIView *view = [[UIView alloc] initWithFrame:CGRectMake(0, 0, width, 150)];
+    UIImageView *face = [[UIImageView alloc] initWithFrame:CGRectMake((width - 80) / 2, 12, 80, 80)];
+    face.image = [Skin avatarPlaceholder];
+    face.autoresizingMask = UIViewAutoresizingFlexibleLeftMargin | UIViewAutoresizingFlexibleRightMargin;
+    [view addSubview:face];
+    [Skin avatar:avatar done:^(UIImage *image) { face.image = image; }];
+    NSArray *lines = @[name ?: @"", detail ?: @""];
+    for (int i = 0; i < 2; i++) {
+        UILabel *l = [[UILabel alloc] initWithFrame:CGRectMake(10, 98 + i * 26, width - 20, i ? 20 : 26)];
+        l.text = lines[i];
+        l.textAlignment = NSTextAlignmentCenter;
+        l.font = i ? [UIFont systemFontOfSize:13] : [UIFont boldSystemFontOfSize:20];
+        l.textColor = i ? [UIColor grayColor] : [UIColor blackColor];
+        l.backgroundColor = [UIColor clearColor];
+        l.autoresizingMask = UIViewAutoresizingFlexibleWidth;
+        [view addSubview:l];
+    }
+    return view;
+}
+
+/* Public profile of a person and the characters they made */
+@interface UserVC : UITableViewController
+@property (nonatomic, copy) NSString *username;
+@property (nonatomic, strong) NSDictionary *info;
+@end
+
+@implementation UserVC
+- (void)viewDidLoad {
+    [super viewDidLoad];
+    self.title = @"Profile";
+    NSString *username = self.username;
+    BG(^{
+        NSString *error = nil;
+        NSDictionary *j = typed([CAI json:@"https://plus.character.ai/chat/user/public/"
+            body:@{@"username": username} token:[CAI token] error:&error], [NSDictionary class]);
+        NSDictionary *info = typed(j[@"public_user"], [NSDictionary class]);
+        UI(^{
+            if (!info) { alert(error ?: @"Profile not found."); return; }
+            self.info = info;
+            NSString *followers = count(info[@"num_followers"]), *following = count(info[@"num_following"]);
+            NSString *detail = [@"@" stringByAppendingString:username];
+            if (followers && following)
+                detail = [detail stringByAppendingFormat:@" \u00b7 %@ followers \u00b7 %@ following",
+                          followers, following];
+            NSString *name = str(info[@"name"]).length ? str(info[@"name"]) : username;
+            self.tableView.tableHeaderView = profileHeader(self.tableView.bounds.size.width, name, detail,
+                                                           str(info[@"avatar_file_name"]));
+            [self.tableView reloadData];
+        });
+    });
+}
+- (NSArray *)characters { return typed(self.info[@"characters"], [NSArray class]); }
+- (NSInteger)numberOfSectionsInTableView:(UITableView *)t { return self.info ? 2 : 0; }
+- (NSInteger)tableView:(UITableView *)t numberOfRowsInSection:(NSInteger)s {
+    return s ? [self characters].count : (str(self.info[@"bio"]).length ? 1 : 0);
+}
+- (NSString *)tableView:(UITableView *)t titleForHeaderInSection:(NSInteger)s {
+    if (s) return [self characters].count ? @"Characters" : @"No public characters";
+    return str(self.info[@"bio"]).length ? @"Bio" : nil;
+}
+- (CGFloat)tableView:(UITableView *)t heightForRowAtIndexPath:(NSIndexPath *)p {
+    return p.section ? 60 : textHeight(t, str(self.info[@"bio"]));
+}
+- (UITableViewCell *)tableView:(UITableView *)t cellForRowAtIndexPath:(NSIndexPath *)p {
+    if (!p.section) return textCell(t, str(self.info[@"bio"]));
+    NSDictionary *c = typed([self characters][p.row], [NSDictionary class]);
+    NSString *name = str(c[@"participant__name"]).length ? str(c[@"participant__name"]) : str(c[@"name"]);
+    return personCell(t, name, plain(str(c[@"title"])), str(c[@"avatar_file_name"]));
+}
+- (void)tableView:(UITableView *)t didSelectRowAtIndexPath:(NSIndexPath *)p {
+    [t deselectRowAtIndexPath:p animated:YES];
+    if (!p.section) return;
+    NSDictionary *c = typed([self characters][p.row], [NSDictionary class]);
+    NSString *name = str(c[@"participant__name"]).length ? str(c[@"participant__name"]) : str(c[@"name"]);
+    showCharacter(self, str(c[@"external_id"]), name, str(c[@"avatar_file_name"]), c);
+}
+@end
+
+static void showUser(UIViewController *from, NSString *username) {
+    if (!username.length) return;
+    UserVC *vc = [[UserVC alloc] initWithStyle:UITableViewStyleGrouped];
+    vc.username = username;
+    [from.navigationController pushViewController:vc animated:YES];
+}
+
+static void showLorebook(UIViewController *from, NSString *lorebook, NSString *chat, NSDictionary *info);
+
+/* A character: what it says about itself, its creator, and a Chat button */
+@interface CharacterVC : UITableViewController
+@property (nonatomic, copy) NSString *characterID, *name, *avatar;
+@property (nonatomic, strong) NSDictionary *info;
+@property (nonatomic, strong) NSArray *texts; /* @[@[title, text]] */
+@end
+
+@implementation CharacterVC
+- (void)viewDidLoad {
+    [super viewDidLoad];
+    self.title = @"Character";
+    [self fill];
+    NSString *cid = self.characterID;
+    BG(^{
+        NSString *error = nil;
+        NSDictionary *j = typed([CAI json:@"https://neo.character.ai/character/v1/get_character_info"
+            body:@{@"external_id": cid ?: @""} token:[CAI token] error:&error], [NSDictionary class]);
+        NSDictionary *info = typed(j[@"character"], [NSDictionary class]);
+        UI(^{
+            if (!info.count) {
+                if (!self.info) alert(error ?: @"Character not found.");
+                return;
+            }
+            self.info = info;
+            [self fill];
+        });
+    });
+}
+
+- (void)fill {
+    NSDictionary *c = self.info;
+    if (str(c[@"participant__name"]).length) self.name = str(c[@"participant__name"]);
+    else if (str(c[@"name"]).length) self.name = str(c[@"name"]);
+    if (str(c[@"avatar_file_name"]).length) self.avatar = str(c[@"avatar_file_name"]);
+    NSString *chats = count(c[@"participant__num_interactions"]);
+    self.tableView.tableHeaderView = profileHeader(self.tableView.bounds.size.width, self.name,
+        chats ? [chats stringByAppendingString:@" interactions"] : nil, self.avatar);
+    NSMutableArray *texts = [NSMutableArray array];
+    for (NSArray *pair in @[@[@"Tagline", @"title"], @[@"Description", @"description"], @[@"Greeting", @"greeting"]])
+        if (str(c[pair[1]]).length) [texts addObject:@[pair[0], plain(str(c[pair[1]]))]];
+    self.texts = texts;
+    [self.tableView reloadData];
+}
+
+/* sections: Chat button (and the lorebook if any), the texts, then the creator */
+- (NSInteger)numberOfSectionsInTableView:(UITableView *)t { return self.texts.count + 2; }
+- (NSInteger)tableView:(UITableView *)t numberOfRowsInSection:(NSInteger)s {
+    if (s == (NSInteger)self.texts.count + 1) return str(self.info[@"user__username"]).length ? 1 : 0;
+    if (s == 0) return str(self.info[@"lorebook_id"]).length ? 2 : 1;
+    return 1;
+}
+- (NSString *)tableView:(UITableView *)t titleForHeaderInSection:(NSInteger)s {
+    if (s == 0) return nil;
+    if (s <= (NSInteger)self.texts.count) return self.texts[s - 1][0];
+    return str(self.info[@"user__username"]).length ? @"Creator" : nil;
+}
+- (CGFloat)tableView:(UITableView *)t heightForRowAtIndexPath:(NSIndexPath *)p {
+    if (p.section && p.section <= (NSInteger)self.texts.count) return textHeight(t, self.texts[p.section - 1][1]);
+    return 44;
+}
+- (UITableViewCell *)tableView:(UITableView *)t cellForRowAtIndexPath:(NSIndexPath *)p {
+    if (p.section == 0) return buttonCell(t, p.row ? @"Lorebook" : @"Chat");
+    if (p.section <= (NSInteger)self.texts.count) return textCell(t, self.texts[p.section - 1][1]);
+    return buttonCell(t, [@"@" stringByAppendingString:str(self.info[@"user__username"])]);
+}
+- (void)tableView:(UITableView *)t didSelectRowAtIndexPath:(NSIndexPath *)p {
+    [t deselectRowAtIndexPath:p animated:YES];
+    if (p.section == 0 && p.row) showLorebook(self, str(self.info[@"lorebook_id"]), nil, nil);
+    else if (p.section == 0) startChat(self, self.characterID, self.name, self.avatar);
+    else if (p.section > (NSInteger)self.texts.count) showUser(self, str(self.info[@"user__username"]));
+}
+@end
+
+static void showCharacter(UIViewController *from, NSString *cid, NSString *name, NSString *avatar,
+                          NSDictionary *info) {
+    if (!cid.length) return;
+    CharacterVC *vc = [[CharacterVC alloc] initWithStyle:UITableViewStyleGrouped];
+    vc.characterID = cid;
+    vc.name = name;
+    vc.avatar = avatar;
+    vc.info = info;
+    vc.hidesBottomBarWhenPushed = [from.navigationController.topViewController hidesBottomBarWhenPushed];
+    [from.navigationController pushViewController:vc animated:YES];
+}
+
+/* ---------- Personas ---------- */
+
+/* The account settings hold the default persona and the per-character ones.
+   change edits a copy of them; blocking, returns an error or nil. */
+static NSString *changeSettings(void (^change)(NSMutableDictionary *settings)) {
+    NSString *error = nil, *token = [CAI token];
+    NSDictionary *now = [CAI get:@"https://plus.character.ai/chat/user/settings/" token:token error:&error];
+    if (!now) return error ?: @"Could not read your settings.";
+    NSMutableDictionary *settings = [now mutableCopy];
+    change(settings);
+    NSDictionary *j = typed([CAI json:@"https://plus.character.ai/chat/user/update_settings/" body:settings
+                                token:token error:&error], [NSDictionary class]);
+    return [j[@"success"] boolValue] ? nil : (error ?: @"The setting was not saved.");
+}
+
+static NSString *personaName(NSDictionary *p) {
+    return str(p[@"participant__name"]).length ? str(p[@"participant__name"]) : str(p[@"name"]);
+}
+
+/* Create or edit one persona */
+@interface PersonaVC : UITableViewController <UITextFieldDelegate, UIActionSheetDelegate>
+@property (nonatomic, copy) NSString *personaID; /* nil = new */
+@property (nonatomic, strong) NSDictionary *persona;
+@property (nonatomic, strong) UITextField *name;
+@property (nonatomic, strong) UITextView *definition;
+@property (nonatomic) BOOL isDefault;
+@end
+
+@implementation PersonaVC
+- (void)viewDidLoad {
+    [super viewDidLoad];
+    self.title = self.personaID ? @"Persona" : @"New persona";
+    CGFloat w = self.view.bounds.size.width;
+    self.name = [[UITextField alloc] initWithFrame:CGRectMake(15, 0, w - 45, 44)];
+    self.name.autoresizingMask = UIViewAutoresizingFlexibleWidth;
+    self.name.contentVerticalAlignment = UIControlContentVerticalAlignmentCenter;
+    self.name.placeholder = @"Name (3 to 20 characters)";
+    self.name.delegate = self;
+    self.definition = [[UITextView alloc] initWithFrame:CGRectMake(6, 4, w - 32, 142)];
+    self.definition.autoresizingMask = UIViewAutoresizingFlexibleWidth;
+    self.definition.font = [UIFont systemFontOfSize:15];
+    self.definition.backgroundColor = [UIColor clearColor];
+    self.navigationItem.rightBarButtonItem = [[UIBarButtonItem alloc] initWithTitle:@"Save"
+        style:UIBarButtonItemStyleBordered target:self action:@selector(save)];
+    if (!self.personaID) return;
+    self.navigationItem.rightBarButtonItem.enabled = NO;
+    NSString *url = [@"https://neo.character.ai/character/v1/get_persona/" stringByAppendingString:self.personaID];
+    BG(^{
+        NSString *error = nil;
+        NSDictionary *p = typed([CAI get:url token:[CAI token] error:&error][@"persona"], [NSDictionary class]);
+        UI(^{
+            if (!p) { alert(error ?: @"Persona not found."); return; }
+            self.persona = p;
+            self.name.text = personaName(p);
+            self.definition.text = str(p[@"definition"]);
+            self.navigationItem.rightBarButtonItem.enabled = YES;
+            [self.tableView reloadData];
+        });
+    });
+}
+- (BOOL)textFieldShouldReturn:(UITextField *)f { [f resignFirstResponder]; return NO; }
+- (void)scrollViewWillBeginDragging:(UIScrollView *)v { [self.view endEditing:YES]; }
+
+/* create or update; changes = fields to set on the existing persona */
+- (void)send:(NSDictionary *)changes {
+    NSString *url = @"https://neo.character.ai/character/v1/create_persona";
+    NSMutableDictionary *body;
+    if (self.personaID) {
+        url = @"https://neo.character.ai/character/v1/update_persona";
+        body = [self.persona mutableCopy];
+        [body addEntriesFromDictionary:changes];
+        body[@"external_id"] = self.personaID;
+    } else {
+        body = [@{@"identifier": [@"id:" stringByAppendingString:[CAI uuid]], @"categories": @[],
+            @"visibility": @"PRIVATE", @"copyable": @NO, @"description": @"This is my persona.",
+            @"greeting": @"Hello! This is my persona", @"avatar_rel_path": @"", @"avatar_file_name": @"",
+            @"img_gen_enabled": @NO, @"base_img_prompt": @"", @"voice_id": @"",
+            @"strip_img_prompt_from_msg": @NO} mutableCopy];
+        [body addEntriesFromDictionary:changes];
+    }
+    self.view.userInteractionEnabled = NO;
+    BG(^{
+        NSString *error = nil;
+        NSDictionary *j = typed([CAI json:url body:body token:[CAI token] error:&error], [NSDictionary class]);
+        UI(^{
+            self.view.userInteractionEnabled = YES;
+            if (!j || (j[@"status"] && ![str(j[@"status"]) isEqual:@"OK"])) {
+                alert(error ?: (str(j[@"error"]).length ? str(j[@"error"]) : @"Not saved."));
+                return;
+            }
+            [self.navigationController popViewControllerAnimated:YES];
+        });
+    });
+}
+
+- (void)save {
+    [self.view endEditing:YES];
+    NSString *name = trim(self.name.text), *definition = self.definition.text ?: @"";
+    if (name.length < 3 || name.length > 20) { alert(@"The name needs 3 to 20 characters."); return; }
+    if (definition.length > 750) { alert(@"The description is limited to 750 characters."); return; }
+    [self send:@{@"name": name, @"title": name, @"participant__name": name, @"definition": definition}];
+}
+
+- (NSInteger)numberOfSectionsInTableView:(UITableView *)t { return self.personaID ? 3 : 2; }
+- (NSInteger)tableView:(UITableView *)t numberOfRowsInSection:(NSInteger)s {
+    return s == 2 ? (self.persona ? 2 : 0) : 1;
+}
+- (NSString *)tableView:(UITableView *)t titleForHeaderInSection:(NSInteger)s {
+    return s == 0 ? @"Name" : (s == 1 ? @"Who you are in chats" : nil);
+}
+- (CGFloat)tableView:(UITableView *)t heightForRowAtIndexPath:(NSIndexPath *)p { return p.section == 1 ? 150 : 44; }
+- (UITableViewCell *)tableView:(UITableView *)t cellForRowAtIndexPath:(NSIndexPath *)p {
+    if (p.section == 2)
+        return buttonCell(t, p.row ? @"Delete persona"
+                                   : (self.isDefault ? @"Stop using as default" : @"Use as default"));
+    UITableViewCell *cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:nil];
+    cell.selectionStyle = UITableViewCellSelectionStyleNone;
+    [cell.contentView addSubview:p.section ? (UIView *)self.definition : (UIView *)self.name];
+    return cell;
+}
+- (void)tableView:(UITableView *)t didSelectRowAtIndexPath:(NSIndexPath *)p {
+    [t deselectRowAtIndexPath:p animated:YES];
+    if (p.section != 2) return;
+    [self.view endEditing:YES];
+    if (p.row) {
+        [[[UIActionSheet alloc] initWithTitle:@"Delete this persona?" delegate:self cancelButtonTitle:@"Cancel"
+            destructiveButtonTitle:@"Delete" otherButtonTitles:nil] showInView:self.view.window];
+        return;
+    }
+    NSString *value = self.isDefault ? @"" : self.personaID;
+    BG(^{
+        NSString *error = changeSettings(^(NSMutableDictionary *s) { s[@"default_persona_id"] = value; });
+        UI(^{
+            if (error) { alert(error); return; }
+            self.isDefault = !self.isDefault;
+            [self.tableView reloadData];
+        });
+    });
+}
+- (void)actionSheet:(UIActionSheet *)sheet clickedButtonAtIndex:(NSInteger)index {
+    if (index == sheet.destructiveButtonIndex) [self send:@{@"archived": @YES}];
+}
+@end
+
+/* All your personas. With characterID: pick the one used with that character. */
+@interface PersonasVC : UITableViewController
+@property (nonatomic, copy) NSString *characterID, *current;
+@property (nonatomic, strong) NSArray *personas;
+@end
+
+@implementation PersonasVC
+- (void)viewDidLoad {
+    [super viewDidLoad];
+    self.title = @"Personas";
+    if (!self.characterID)
+        self.navigationItem.rightBarButtonItem = [[UIBarButtonItem alloc]
+            initWithBarButtonSystemItem:UIBarButtonSystemItemAdd target:self action:@selector(add)];
+}
+- (void)viewWillAppear:(BOOL)animated { [super viewWillAppear:animated]; [self load]; }
+- (void)load {
+    NSString *cid = self.characterID;
+    BG(^{
+        NSString *error = nil, *token = [CAI token];
+        NSDictionary *j = [CAI get:@"https://neo.character.ai/character/v1/get_user_personas?force_refresh=1"
+                             token:token error:&error];
+        NSArray *list = typed(j[@"personas"], [NSArray class]);
+        NSDictionary *settings = [CAI get:@"https://plus.character.ai/chat/user/settings/" token:token error:&error];
+        NSString *current = cid ? str(typed(settings[@"personaOverrides"], [NSDictionary class])[cid])
+                                : str(settings[@"default_persona_id"]);
+        UI(^{
+            if (!list) { alert(error ?: @"Could not load your personas."); return; }
+            self.personas = list;
+            self.current = current;
+            [self.tableView reloadData];
+        });
+    });
+}
+- (void)add {
+    [self.navigationController pushViewController:[[PersonaVC alloc] initWithStyle:UITableViewStyleGrouped]
+                                         animated:YES];
+}
+- (NSInteger)extra { return self.characterID ? 1 : 0; }
+- (NSInteger)tableView:(UITableView *)t numberOfRowsInSection:(NSInteger)s {
+    return self.personas ? self.personas.count + [self extra] : 0;
+}
+- (NSString *)tableView:(UITableView *)t titleForFooterInSection:(NSInteger)s {
+    if (!self.personas) return nil;
+    if (self.characterID) return @"Used in your chats with this character. Create personas in the Me tab.";
+    return self.personas.count ? @"The checked persona is the default." : @"No persona yet. Tap + to create one.";
+}
+- (UITableViewCell *)tableView:(UITableView *)t cellForRowAtIndexPath:(NSIndexPath *)p {
+    UITableViewCell *cell = [t dequeueReusableCellWithIdentifier:@"p"];
+    if (!cell) cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:@"p"];
+    NSDictionary *persona = p.row >= [self extra] ? self.personas[p.row - [self extra]] : nil;
+    cell.textLabel.text = persona ? personaName(persona) : @"Use my default persona";
+    BOOL checked = persona ? [str(persona[@"external_id"]) isEqual:self.current] : !self.current.length;
+    cell.accessoryType = checked ? UITableViewCellAccessoryCheckmark : UITableViewCellAccessoryNone;
+    return cell;
+}
+- (void)tableView:(UITableView *)t didSelectRowAtIndexPath:(NSIndexPath *)p {
+    [t deselectRowAtIndexPath:p animated:YES];
+    NSDictionary *persona = p.row >= [self extra] ? self.personas[p.row - [self extra]] : nil;
+    NSString *pid = str(persona[@"external_id"]), *cid = self.characterID;
+    if (!cid) {
+        PersonaVC *vc = [[PersonaVC alloc] initWithStyle:UITableViewStyleGrouped];
+        vc.personaID = pid;
+        vc.isDefault = [pid isEqual:self.current];
+        [self.navigationController pushViewController:vc animated:YES];
+        return;
+    }
+    BG(^{
+        NSString *error = changeSettings(^(NSMutableDictionary *s) {
+            NSMutableDictionary *o = [NSMutableDictionary dictionary];
+            [o addEntriesFromDictionary:typed(s[@"personaOverrides"], [NSDictionary class])];
+            if (pid.length) o[cid] = pid; else [o removeObjectForKey:cid];
+            s[@"personaOverrides"] = o;
+        });
+        UI(^{
+            if (error) { alert(error); return; }
+            self.current = pid;
+            [self.tableView reloadData];
+        });
+    });
+}
+@end
+
+/* ---------- Lorebooks ---------- */
+
+/* Sets (or with "" removes) the lorebook of one chat */
+static void setChatLorebook(NSString *chat, NSString *lorebook) {
+    NSString *url = [NSString stringWithFormat:@"https://neo.character.ai/chat/%@/lorebook", chat];
+    BG(^{
+        NSString *error = nil;
+        id ok = [CAI send:@"PATCH" url:url body:@{@"lorebook_id": lorebook} token:[CAI token] error:&error];
+        UI(^{ alert(ok ? (lorebook.length ? @"Lorebook set for this chat." : @"Lorebook removed from this chat.")
+                       : error); });
+    });
+}
+
+static void showLorebooks(UIViewController *from, NSString *chat);
+
+/* One lorebook and its entries */
+@interface LorebookVC : UITableViewController
+@property (nonatomic, copy) NSString *lorebookID, *chatID;
+@property (nonatomic, strong) NSDictionary *book;
+@end
+
+@implementation LorebookVC
+- (void)viewDidLoad {
+    [super viewDidLoad];
+    self.title = @"Lorebook";
+    NSString *url = [NSString stringWithFormat:@"https://neo.character.ai/lorebooks/%@/", self.lorebookID];
+    BG(^{
+        NSString *error = nil;
+        NSDictionary *j = [CAI get:url token:[CAI token] error:&error];
+        NSDictionary *book = typed(j[@"lorebook"], [NSDictionary class]) ?: j;
+        UI(^{
+            if (!book) {
+                if (!self.book) alert(error ?: @"This lorebook cannot be read.");
+                return;
+            }
+            self.book = book;
+            [self.tableView reloadData];
+        });
+    });
+}
+- (NSArray *)entries { return typed(self.book[@"lores"], [NSArray class]); }
+- (NSString *)entry:(NSInteger)row {
+    NSDictionary *lore = typed([self entries][row], [NSDictionary class]);
+    NSMutableArray *words = [NSMutableArray array];
+    for (id word in typed(lore[@"keywords"], [NSArray class]))
+        if (typed(word, [NSString class])) [words addObject:word];
+    NSString *text = str(lore[@"description"]);
+    if (words.count) text = [text stringByAppendingFormat:@"\n\nKeywords: %@", [words componentsJoinedByString:@", "]];
+    return [NSString stringWithFormat:@"%@\n%@", str(lore[@"name"]), text];
+}
+- (NSString *)about {
+    return [NSString stringWithFormat:@"%@\n%@", str(self.book[@"name"]), str(self.book[@"description"])];
+}
+/* sections: description, "use" button, entries */
+- (NSInteger)numberOfSectionsInTableView:(UITableView *)t { return self.book ? 3 : 0; }
+- (NSInteger)tableView:(UITableView *)t numberOfRowsInSection:(NSInteger)s {
+    return s == 0 ? 1 : (s == 1 ? (self.chatID ? 2 : 0) : [self entries].count);
+}
+- (NSString *)tableView:(UITableView *)t titleForHeaderInSection:(NSInteger)s {
+    return s == 2 && [self entries].count ? @"Entries" : nil;
+}
+- (CGFloat)tableView:(UITableView *)t heightForRowAtIndexPath:(NSIndexPath *)p {
+    if (p.section == 1) return 44;
+    return textHeight(t, p.section ? [self entry:p.row] : [self about]);
+}
+- (UITableViewCell *)tableView:(UITableView *)t cellForRowAtIndexPath:(NSIndexPath *)p {
+    if (p.section == 1) return buttonCell(t, p.row ? @"Other lorebooks" : @"Use in this chat");
+    return textCell(t, p.section ? [self entry:p.row] : [self about]);
+}
+- (void)tableView:(UITableView *)t didSelectRowAtIndexPath:(NSIndexPath *)p {
+    [t deselectRowAtIndexPath:p animated:YES];
+    if (p.section != 1) return;
+    if (!p.row) { setChatLorebook(self.chatID, self.lorebookID); return; }
+    showLorebooks(self, self.chatID);
+}
+@end
+
+static void showLorebook(UIViewController *from, NSString *lorebook, NSString *chat, NSDictionary *info) {
+    if (!lorebook.length) return;
+    LorebookVC *vc = [[LorebookVC alloc] initWithStyle:UITableViewStyleGrouped];
+    vc.lorebookID = lorebook;
+    vc.chatID = chat;
+    vc.book = info;
+    [from.navigationController pushViewController:vc animated:YES];
+}
+
+/* Your lorebooks and a search of the public ones */
+@interface LorebooksVC : UITableViewController <UISearchBarDelegate>
+@property (nonatomic, copy) NSString *chatID;
+@property (nonatomic, strong) NSArray *mine, *found;
+@property (nonatomic) NSInteger search;
+@end
+
+@implementation LorebooksVC
+- (void)viewDidLoad {
+    [super viewDidLoad];
+    self.title = @"Lorebooks";
+    UISearchBar *bar = [[UISearchBar alloc] initWithFrame:CGRectMake(0, 0, self.view.bounds.size.width, 44)];
+    bar.placeholder = @"Search public lorebooks";
+    bar.tintColor = [UIColor colorWithRed:0.55 green:0.62 blue:0.71 alpha:1];
+    bar.backgroundImage = [Skin barImage];
+    bar.delegate = self;
+    self.tableView.tableHeaderView = bar;
+    if (self.chatID)
+        self.navigationItem.rightBarButtonItem = [[UIBarButtonItem alloc] initWithTitle:@"None"
+            style:UIBarButtonItemStyleBordered target:self action:@selector(none)];
+    BG(^{
+        NSString *error = nil;
+        NSDictionary *j = [CAI get:@"https://neo.character.ai/lorebooks/" token:[CAI token] error:&error];
+        UI(^{
+            if (!j) { alert(error); return; }
+            self.mine = typed(j[@"lorebooks"], [NSArray class]);
+            [self.tableView reloadData];
+        });
+    });
+}
+- (void)none { setChatLorebook(self.chatID, @""); }
+- (void)searchBarSearchButtonClicked:(UISearchBar *)bar {
+    NSString *query = trim(bar.text);
+    if (!query.length) return;
+    [bar resignFirstResponder];
+    NSInteger number = ++self.search;
+    NSString *url = [NSString stringWithFormat:
+        @"https://neo.character.ai/search/v1/lorebook?limit=20&attachable_only=true&query=%@", escape(query)];
+    BG(^{
+        NSString *error = nil;
+        NSDictionary *j = [CAI get:url token:[CAI token] error:&error];
+        UI(^{
+            if (number != self.search) return;
+            if (!j) { alert(error); return; }
+            self.found = typed(j[@"lorebooks"], [NSArray class]) ?: @[];
+            [self.tableView reloadData];
+        });
+    });
+}
+- (NSArray *)list:(NSInteger)section { return section ? self.mine : self.found; }
+- (NSInteger)numberOfSectionsInTableView:(UITableView *)t { return 2; }
+- (NSInteger)tableView:(UITableView *)t numberOfRowsInSection:(NSInteger)s { return [self list:s].count; }
+- (NSString *)tableView:(UITableView *)t titleForHeaderInSection:(NSInteger)s {
+    if (s) return self.mine.count ? @"My lorebooks" : nil;
+    return self.found ? (self.found.count ? @"Results" : @"No results") : nil;
+}
+- (UITableViewCell *)tableView:(UITableView *)t cellForRowAtIndexPath:(NSIndexPath *)p {
+    UITableViewCell *cell = [t dequeueReusableCellWithIdentifier:@"l"];
+    if (!cell) {
+        cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle reuseIdentifier:@"l"];
+        cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+    }
+    NSDictionary *book = typed([self list:p.section][p.row], [NSDictionary class]);
+    cell.textLabel.text = str(book[@"name"]);
+    cell.detailTextLabel.text = str(book[@"description"]);
+    return cell;
+}
+- (void)tableView:(UITableView *)t didSelectRowAtIndexPath:(NSIndexPath *)p {
+    [t deselectRowAtIndexPath:p animated:YES];
+    NSDictionary *book = typed([self list:p.section][p.row], [NSDictionary class]);
+    showLorebook(self, str(book[@"lorebook_id"]), self.chatID, book);
+}
+@end
+
+static void showLorebooks(UIViewController *from, NSString *chat) {
+    LorebooksVC *vc = [[LorebooksVC alloc] initWithStyle:UITableViewStylePlain];
+    vc.chatID = chat;
+    [from.navigationController pushViewController:vc animated:YES];
+}
+
+/* ---------- Chat options ---------- */
+
+/* Every past conversation with one character */
+@interface HistoryVC : UITableViewController
+@property (nonatomic, copy) NSString *characterID, *name, *avatar;
+@property (nonatomic, strong) NSArray *chats;
+@end
+
+@implementation HistoryVC
+- (void)viewDidLoad {
+    [super viewDidLoad];
+    self.title = @"History";
+    self.tableView.rowHeight = 60;
+    NSString *url = [@"https://neo.character.ai/chats/?num_preview_turns=2&character_ids="
+                     stringByAppendingString:self.characterID];
+    BG(^{
+        NSString *error = nil;
+        NSDictionary *j = [CAI get:url token:[CAI token] error:&error];
+        UI(^{
+            if (!j) { alert(error); return; }
+            self.chats = typed(j[@"chats"], [NSArray class]);
+            [self.tableView reloadData];
+        });
+    });
+}
+- (NSInteger)tableView:(UITableView *)t numberOfRowsInSection:(NSInteger)s { return self.chats.count; }
+- (UITableViewCell *)tableView:(UITableView *)t cellForRowAtIndexPath:(NSIndexPath *)p {
+    NSDictionary *chat = self.chats[p.row];
+    NSString *title = str(chat[@"name"]);
+    if (!title.length) {
+        title = str(chat[@"create_time"]);
+        if (title.length >= 16)
+            title = [[title substringToIndex:16] stringByReplacingOccurrencesOfString:@"T" withString:@" "];
+    }
+    NSDictionary *last = [typed(chat[@"preview_turns"], [NSArray class]) firstObject];
+    return personCell(t, title.length ? title : @"Chat", plain(str(candidate(last)[@"raw_content"])), self.avatar);
+}
+- (void)tableView:(UITableView *)t didSelectRowAtIndexPath:(NSIndexPath *)p {
+    [t deselectRowAtIndexPath:p animated:YES];
+    openChat(self, str(self.chats[p.row][@"chat_id"]), self.characterID, self.name, self.avatar);
+}
+@end
+
+/* Which model answers in this chat */
+@interface ModelVC : UITableViewController
+@property (nonatomic, copy) NSString *chatID, *current;
+@property (nonatomic, strong) NSArray *models;
+@end
+
+@implementation ModelVC
+- (void)viewDidLoad {
+    [super viewDidLoad];
+    self.title = @"Chat model";
+    NSString *url = [NSString stringWithFormat:@"https://neo.character.ai/chat/%@/", self.chatID];
+    BG(^{
+        NSString *error = nil;
+        NSDictionary *j = [CAI get:@"https://neo.character.ai/get-available-models" token:[CAI token] error:&error];
+        NSString *ignored = nil;
+        NSDictionary *chat = typed([CAI get:url token:[CAI token] error:&ignored][@"chat"], [NSDictionary class]);
+        NSMutableArray *models = [NSMutableArray array];
+        for (id model in typed(j[@"available_models"], [NSArray class]))
+            if (typed(model, [NSString class])) [models addObject:model];
+        UI(^{
+            if (!models.count) { alert(error ?: @"No model to choose from."); return; }
+            self.models = models;
+            self.current = str(chat[@"preferred_model_type"]);
+            [self.tableView reloadData];
+        });
+    });
+}
+- (NSInteger)tableView:(UITableView *)t numberOfRowsInSection:(NSInteger)s { return self.models.count; }
+- (UITableViewCell *)tableView:(UITableView *)t cellForRowAtIndexPath:(NSIndexPath *)p {
+    UITableViewCell *cell = [t dequeueReusableCellWithIdentifier:@"m"];
+    if (!cell) cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:@"m"];
+    NSString *model = self.models[p.row];
+    cell.textLabel.text = [[[model stringByReplacingOccurrencesOfString:@"MODEL_TYPE_" withString:@""]
+        stringByReplacingOccurrencesOfString:@"_" withString:@" "] capitalizedString];
+    cell.accessoryType = [model isEqual:self.current] ? UITableViewCellAccessoryCheckmark
+                                                      : UITableViewCellAccessoryNone;
+    return cell;
+}
+- (NSString *)tableView:(UITableView *)t titleForFooterInSection:(NSInteger)s {
+    return self.models.count ? @"Some models may require c.ai+." : nil;
+}
+- (void)tableView:(UITableView *)t didSelectRowAtIndexPath:(NSIndexPath *)p {
+    [t deselectRowAtIndexPath:p animated:YES];
+    NSString *model = self.models[p.row];
+    NSString *url = [NSString stringWithFormat:@"https://neo.character.ai/chat/%@/preferred-model-type", self.chatID];
+    BG(^{
+        NSString *error = nil;
+        id ok = [CAI send:@"PATCH" url:url body:@{@"preferred_model_type": model} token:[CAI token] error:&error];
+        UI(^{
+            if (!ok) { alert(error); return; }
+            self.current = model;
+            [self.tableView reloadData];
+        });
+    });
+}
+@end
+
 /* ---------- Conversation ---------- */
-@interface ChatVC : UIViewController <UITableViewDataSource, UITableViewDelegate, UITextFieldDelegate>
+@interface ChatVC : UIViewController <UITableViewDataSource, UITableViewDelegate, UITextViewDelegate,
+    UIActionSheetDelegate, UIAlertViewDelegate>
 @property (nonatomic, copy) NSString *chatID, *characterID, *avatar;
 @property (nonatomic, strong) UIImage *face;
 @property (nonatomic, strong) NSMutableArray *messages; /* @{me, text} */
 @property (nonatomic, strong) UITableView *table;
 @property (nonatomic, strong) UIView *bar;
-@property (nonatomic, strong) UITextField *field;
+@property (nonatomic, strong) UITextView *field;
+@property (nonatomic, strong) UILabel *hint;
+@property (nonatomic, copy) NSString *lorebook; /* of the chat or else of the character */
+@property (nonatomic) CGFloat keyboardTop; /* 0 = keyboard hidden */
 @property (nonatomic, strong) UIButton *button;
 @end
 
@@ -139,23 +937,37 @@ static void flatLayout(UIViewController *vc) {
     self.table.backgroundColor = [Skin paper];
     self.bar = [[UIView alloc] initWithFrame:CGRectMake(0, s.height - 44, s.width, 44)];
     self.bar.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleTopMargin;
-    self.bar.backgroundColor = [UIColor colorWithPatternImage:[Skin barImage]];
-    self.field = [[UITextField alloc] initWithFrame:CGRectMake(6, 6, s.width - 82, 32)];
-    self.field.autoresizingMask = UIViewAutoresizingFlexibleWidth;
-    self.field.borderStyle = UITextBorderStyleRoundedRect;
-    self.field.placeholder = @"Message";
-    self.field.returnKeyType = UIReturnKeySend;
+    /* stretched, not tiled: a tiled picture repeats when the bar grows */
+    UIImageView *back = [[UIImageView alloc] initWithFrame:self.bar.bounds];
+    back.image = [[Skin barImage] resizableImageWithCapInsets:UIEdgeInsetsMake(1, 0, 1, 0)
+                                                 resizingMode:UIImageResizingModeStretch];
+    back.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+    [self.bar addSubview:back];
+    /* Return adds a line; only the button sends */
+    self.field = [[UITextView alloc] initWithFrame:CGRectMake(6, 5, s.width - 82, 34)];
+    self.field.font = [UIFont systemFontOfSize:15];
+    self.field.layer.cornerRadius = 8;
+    self.field.layer.borderWidth = 1;
+    self.field.layer.borderColor = [UIColor colorWithWhite:0.55 alpha:1].CGColor;
     self.field.delegate = self;
+    self.hint = [[UILabel alloc] initWithFrame:CGRectMake(15, 5, 150, 34)];
+    self.hint.text = @"Message";
+    self.hint.font = self.field.font;
+    self.hint.textColor = [UIColor lightGrayColor];
+    self.hint.backgroundColor = [UIColor clearColor];
     self.button = [UIButton buttonWithType:UIButtonTypeCustom];
     [self.button setBackgroundImage:[Skin buttonImage:NO] forState:UIControlStateNormal];
     [self.button setBackgroundImage:[Skin buttonImage:YES] forState:UIControlStateHighlighted];
     self.button.titleLabel.font = [UIFont boldSystemFontOfSize:13];
     self.button.frame = CGRectMake(s.width - 72, 6, 66, 32);
-    self.button.autoresizingMask = UIViewAutoresizingFlexibleLeftMargin;
+    self.button.autoresizingMask = UIViewAutoresizingFlexibleLeftMargin | UIViewAutoresizingFlexibleTopMargin;
     [self.button setTitle:@"Send" forState:UIControlStateNormal];
     [self.button addTarget:self action:@selector(send) forControlEvents:UIControlEventTouchUpInside];
     [self.bar addSubview:self.field];
     [self.bar addSubview:self.button];
+    [self.bar addSubview:self.hint];
+    self.navigationItem.rightBarButtonItem = [[UIBarButtonItem alloc] initWithTitle:@"Options"
+        style:UIBarButtonItemStyleBordered target:self action:@selector(menu)];
     [self.view addSubview:self.table];
     [self.view addSubview:self.bar];
     [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(keyboard:)
@@ -166,17 +978,67 @@ static void flatLayout(UIViewController *vc) {
         [weakSelf.table reloadData];
     }];
     [self load];
+    [self findLorebook];
+}
+
+- (void)findLorebook {
+    NSString *chat = self.chatID, *cid = self.characterID ?: @"";
+    BG(^{
+        NSString *error = nil, *token = [CAI token];
+        NSDictionary *j = [CAI get:[NSString stringWithFormat:@"https://neo.character.ai/chat/%@/", chat]
+                             token:token error:&error];
+        NSString *found = str(typed(j[@"chat"], [NSDictionary class])[@"lorebook_id"]);
+        if (!found.length) {
+            j = typed([CAI json:@"https://neo.character.ai/character/v1/get_character_info"
+                           body:@{@"external_id": cid} token:token error:&error], [NSDictionary class]);
+            found = str(typed(j[@"character"], [NSDictionary class])[@"lorebook_id"]);
+        }
+        UI(^{ self.lorebook = found; });
+    });
 }
 
 - (void)dealloc { [[NSNotificationCenter defaultCenter] removeObserver:self]; }
 
 - (void)keyboard:(NSNotification *)n {
+    if (!self.view.window) return;
     CGRect k = [self.view convertRect:[n.userInfo[UIKeyboardFrameEndUserInfoKey] CGRectValue] fromView:nil];
-    CGFloat bottom = MIN(CGRectGetMinY(k), self.view.bounds.size.height);
-    CGFloat w = self.view.bounds.size.width;
-    self.bar.frame = CGRectMake(0, bottom - 44, w, 44);
-    self.table.frame = CGRectMake(0, 0, w, bottom - 44);
+    self.keyboardTop = CGRectGetMinY(k) < self.view.bounds.size.height ? CGRectGetMinY(k) : 0;
+    [self layoutBar];
     [self scrollDown];
+}
+
+/* The input grows with its lines, up to about five */
+- (void)layoutBar {
+    CGFloat w = self.view.bounds.size.width, bottom = self.view.bounds.size.height;
+    if (self.keyboardTop > 0) bottom = MIN(self.keyboardTop, bottom);
+    BOOL modern = [[[UIDevice currentDevice] systemVersion] floatValue] >= 7;
+    CGFloat lines = modern ? [self.field sizeThatFits:CGSizeMake(w - 82, 10000)].height
+                           : self.field.contentSize.height;
+    CGFloat h = MAX(34, MIN(ceilf(lines), 108));
+    self.bar.frame = CGRectMake(0, bottom - h - 10, w, h + 10);
+    self.table.frame = CGRectMake(0, 0, w, bottom - h - 10);
+    self.field.frame = CGRectMake(6, 5, w - 82, h);
+    self.button.frame = CGRectMake(w - 72, h + 10 - 38, 66, 32);
+    self.hint.hidden = self.field.text.length > 0;
+    /* when everything fits, do not leave the text scrolled away */
+    if (lines <= h) self.field.contentOffset = CGPointZero;
+    [self.button setTitle:trim(self.field.text).length ? @"Send" : @"Continue" forState:UIControlStateNormal];
+}
+
+- (void)viewDidLayoutSubviews {
+    [super viewDidLayoutSubviews];
+    [self layoutBar];
+}
+
+- (void)textViewDidChange:(UITextView *)v {
+    [self layoutBar];
+    if (v.contentSize.height > v.bounds.size.height) [v scrollRangeToVisible:v.selectedRange];
+    [self scrollDown];
+}
+
+/* Dragging the conversation hides the keyboard */
+- (void)scrollViewWillBeginDragging:(UIScrollView *)v {
+    if (v == self.table) [self.field resignFirstResponder];
 }
 
 - (void)scrollDown {
@@ -213,15 +1075,14 @@ static void flatLayout(UIViewController *vc) {
     });
 }
 
-- (BOOL)textFieldShouldReturn:(UITextField *)field { [self send]; return NO; }
-
+/* With nothing typed, the character goes on by itself */
 - (void)send {
-    NSString *text = [self.field.text stringByTrimmingCharactersInSet:
-                      [NSCharacterSet whitespaceAndNewlineCharacterSet]];
-    if (!text.length || !self.button.enabled) return;
+    NSString *text = trim(self.field.text);
+    if (!self.button.enabled) return;
     self.field.text = @"";
+    [self layoutBar];
     [self busy:YES];
-    [self.messages addObject:@{@"me": @YES, @"text": text}];
+    if (text.length) [self.messages addObject:@{@"me": @YES, @"text": text}];
     NSUInteger answer = self.messages.count;
     [self.messages addObject:@{@"me": @NO, @"text": @"…"}];
     [self refresh];
@@ -233,7 +1094,10 @@ static void flatLayout(UIViewController *vc) {
                          @"not_short out_of_character repetitive short" componentsSeparatedByString:@" "])
         notes[k] = @0;
     NSString *cand = [CAI uuid];
-    NSDictionary *command = @{
+    NSDictionary *command = !text.length ? @{
+        @"command": @"generate_turn", @"origin_id": @"web-next", @"request_id": [CAI uuid],
+        @"payload": @{@"chat_type": @"TYPE_ONE_ON_ONE", @"chat_id": self.chatID,
+                      @"character_id": self.characterID}} : @{
         @"command": @"create_and_generate_turn", @"origin_id": @"web-next", @"request_id": [CAI uuid],
         @"payload": @{
             @"character_id": self.characterID, @"num_candidates": @1, @"previous_annotations": notes,
@@ -258,7 +1122,12 @@ static void flatLayout(UIViewController *vc) {
         }];
         UI(^{
             [self busy:NO];
-            if (!ok) { self.field.text = text; alert(error); [self load]; }
+            if (!ok) {
+                if (!self.field.text.length) self.field.text = text;
+                [self layoutBar];
+                alert(error);
+                [self load];
+            }
         });
     });
 }
@@ -312,72 +1181,79 @@ static void flatLayout(UIViewController *vc) {
 - (void)tableView:(UITableView *)t didSelectRowAtIndexPath:(NSIndexPath *)p {
     [UIPasteboard generalPasteboard].string = self.messages[p.row][@"text"];
 }
+
+- (void)menu {
+    [self.field resignFirstResponder];
+    UIActionSheet *sheet = [[UIActionSheet alloc] initWithTitle:nil delegate:self cancelButtonTitle:nil
+        destructiveButtonTitle:nil otherButtonTitles:@"New chat", @"Chat history", @"Rename chat",
+        @"Chat model", @"Persona", nil];
+    if (self.lorebook.length) [sheet addButtonWithTitle:@"Lorebook"];
+    [sheet addButtonWithTitle:@"Character profile"];
+    sheet.cancelButtonIndex = [sheet addButtonWithTitle:@"Cancel"];
+    [sheet showInView:self.view];
+}
+
+- (void)actionSheet:(UIActionSheet *)sheet clickedButtonAtIndex:(NSInteger)index {
+    if (index < 0 || index == sheet.cancelButtonIndex) return;
+    NSString *choice = [sheet buttonTitleAtIndex:index];
+    if ([choice isEqual:@"New chat"]) {
+        if (!self.button.enabled) { alert(@"Wait for the answer to finish."); return; }
+        startChat(self, self.characterID, self.title, self.avatar);
+    } else if ([choice isEqual:@"Chat history"]) {
+        HistoryVC *vc = [[HistoryVC alloc] initWithStyle:UITableViewStylePlain];
+        vc.characterID = self.characterID;
+        vc.name = self.title;
+        vc.avatar = self.avatar;
+        [self.navigationController pushViewController:vc animated:YES];
+    } else if ([choice isEqual:@"Rename chat"]) {
+        UIAlertView *a = [[UIAlertView alloc] initWithTitle:@"Rename chat" message:nil delegate:self
+            cancelButtonTitle:@"Cancel" otherButtonTitles:@"Save", nil];
+        a.alertViewStyle = UIAlertViewStylePlainTextInput;
+        [a show];
+    } else if ([choice isEqual:@"Chat model"]) {
+        ModelVC *vc = [[ModelVC alloc] initWithStyle:UITableViewStyleGrouped];
+        vc.chatID = self.chatID;
+        [self.navigationController pushViewController:vc animated:YES];
+    } else if ([choice isEqual:@"Persona"]) {
+        PersonasVC *vc = [[PersonasVC alloc] initWithStyle:UITableViewStyleGrouped];
+        vc.characterID = self.characterID;
+        [self.navigationController pushViewController:vc animated:YES];
+    } else if ([choice isEqual:@"Lorebook"]) {
+        showLorebook(self, self.lorebook, self.chatID, nil);
+    } else if ([choice isEqual:@"Character profile"]) {
+        showCharacter(self, self.characterID, self.title, self.avatar, nil);
+    }
+}
+
+- (void)alertView:(UIAlertView *)a clickedButtonAtIndex:(NSInteger)index {
+    if (index == a.cancelButtonIndex || a.alertViewStyle != UIAlertViewStylePlainTextInput) return;
+    NSString *name = trim([a textFieldAtIndex:0].text);
+    if (!name.length) return;
+    NSString *url = [NSString stringWithFormat:@"https://neo.character.ai/chat/%@/update_name", self.chatID];
+    BG(^{
+        NSString *error = nil;
+        id ok = [CAI send:@"PATCH" url:url body:@{@"name": name} token:[CAI token] error:&error];
+        UI(^{ alert(ok ? @"Chat renamed. The name shows in Chat history." : error); });
+    });
+}
 @end
 
-/* ---------- Lists ---------- */
-
-static void openChat(UIViewController *from, NSString *chat, NSString *character, NSString *name,
-                     NSString *avatar) {
+static UIViewController *newChatVC(NSString *chat, NSString *character, NSString *name, NSString *avatar) {
     ChatVC *vc = [[ChatVC alloc] init];
     vc.chatID = chat;
     vc.characterID = character;
     vc.avatar = avatar;
     vc.title = name;
     vc.hidesBottomBarWhenPushed = YES;
-    [from.navigationController pushViewController:vc animated:YES];
+    return vc;
 }
+static BOOL isChatVC(UIViewController *vc) { return [vc isKindOfClass:[ChatVC class]]; }
 
-static void startChat(UIViewController *from, NSString *cid, NSString *known, NSString *avatar) {
-    NSString *chat = [CAI uuid];
-    NSDictionary *command = @{
-        @"command": @"create_chat", @"request_id": [CAI uuid],
-        @"payload": @{@"with_greeting": @YES, @"chat": @{
-            @"chat_id": chat, @"creator_id": [CAI accountID] ?: @"", @"visibility": @"VISIBILITY_PRIVATE",
-            @"character_id": cid, @"type": @"TYPE_ONE_ON_ONE"}}};
-    from.view.userInteractionEnabled = NO;
-    [UIApplication sharedApplication].networkActivityIndicatorVisible = YES;
-    BG(^{
-        NSString *error = nil;
-        __block NSString *name = known.length ? known : @"Chat";
-        BOOL ok = [CAI command:command error:&error handler:^BOOL(NSDictionary *reply) {
-            if (![reply[@"command"] isEqual:@"add_turn"]) return NO; /* greeting */
-            NSDictionary *turn = typed(reply[@"turn"], [NSDictionary class]);
-            NSString *who = str(typed(turn[@"author"], [NSDictionary class])[@"name"]);
-            if (who.length) name = who;
-            return YES;
-        }];
-        UI(^{
-            from.view.userInteractionEnabled = YES;
-            [UIApplication sharedApplication].networkActivityIndicatorVisible = NO;
-            if (ok) openChat(from, chat, cid, name, avatar); else alert(error);
-        });
-    });
-}
+/* ---------- Lists ---------- */
 
-/* Cell with an avatar */
-static UITableViewCell *personCell(UITableView *t, NSString *title, NSString *detail, NSString *avatar) {
-    UITableViewCell *cell = [t dequeueReusableCellWithIdentifier:@"c"];
-    if (!cell) {
-        cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle reuseIdentifier:@"c"];
-        cell.textLabel.font = [UIFont boldSystemFontOfSize:17];
-        cell.detailTextLabel.numberOfLines = 2;
-        cell.detailTextLabel.font = [UIFont systemFontOfSize:12];
-        cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
-    }
-    cell.textLabel.text = title;
-    cell.detailTextLabel.text = detail;
-    cell.imageView.image = [Skin avatarPlaceholder];
-    cell.tag++; /* do not apply the picture of a recycled row */
-    NSInteger tag = cell.tag;
-    __weak UITableViewCell *weak = cell;
-    [Skin avatar:avatar done:^(UIImage *image) {
-        if (weak.tag == tag) { weak.imageView.image = image; [weak setNeedsLayout]; }
-    }];
-    return cell;
-}
-
-@interface ChatsVC : UITableViewController
+@interface ChatsVC : UITableViewController <UIAlertViewDelegate>
 @property (nonatomic, strong) NSArray *chats;
+@property (nonatomic, copy) NSString *removing; /* character id */
 @end
 
 @implementation ChatsVC
@@ -385,8 +1261,6 @@ static UITableViewCell *personCell(UITableView *t, NSString *title, NSString *de
     [super viewDidLoad];
     self.title = @"Chats";
     self.tableView.rowHeight = 60;
-    self.navigationItem.leftBarButtonItem = [[UIBarButtonItem alloc] initWithTitle:@"Token"
-        style:UIBarButtonItemStyleBordered target:self action:@selector(askToken)];
     self.refreshControl = [[UIRefreshControl alloc] init];
     [self.refreshControl addTarget:self action:@selector(load) forControlEvents:UIControlEventValueChanged];
 }
@@ -397,16 +1271,9 @@ static UITableViewCell *personCell(UITableView *t, NSString *title, NSString *de
 }
 
 - (void)askToken {
-    SetupVC *setup = [[SetupVC alloc] init];
     __weak ChatsVC *me = self;
-    setup.done = ^{ me.chats = nil; [me.tableView reloadData]; [me dismissViewControllerAnimated:YES completion:nil]; };
-    if ([CAI token])
-        setup.navigationItem.leftBarButtonItem = [[UIBarButtonItem alloc]
-            initWithTitle:@"Cancel" style:UIBarButtonItemStyleBordered target:self action:@selector(close)];
-    [self presentViewController:[[UINavigationController alloc] initWithRootViewController:setup]
-                       animated:YES completion:nil];
+    askToken(self, ^{ me.chats = nil; [me.tableView reloadData]; });
 }
-- (void)close { [self dismissViewControllerAnimated:YES completion:nil]; }
 
 - (void)load {
     BG(^{
@@ -434,20 +1301,52 @@ static UITableViewCell *personCell(UITableView *t, NSString *title, NSString *de
     openChat(self, str(chat[@"chat_id"]), str(chat[@"character_id"]), str(chat[@"character_name"]),
              str(chat[@"character_avatar_uri"]));
 }
+
+/* Swipe a row to take a character out of the recent chats */
+- (BOOL)tableView:(UITableView *)t canEditRowAtIndexPath:(NSIndexPath *)p { return YES; }
+- (NSString *)tableView:(UITableView *)t titleForDeleteConfirmationButtonForRowAtIndexPath:(NSIndexPath *)p {
+    return @"Remove";
+}
+- (void)tableView:(UITableView *)t commitEditingStyle:(UITableViewCellEditingStyle)style
+        forRowAtIndexPath:(NSIndexPath *)p {
+    if (style != UITableViewCellEditingStyleDelete) return;
+    NSDictionary *chat = self.chats[p.row];
+    self.removing = str(chat[@"character_id"]);
+    [[[UIAlertView alloc] initWithTitle:str(chat[@"character_name"])
+        message:@"Remove this character from your recent chats?" delegate:self
+        cancelButtonTitle:@"Cancel" otherButtonTitles:@"Remove", nil] show];
+}
+- (void)alertView:(UIAlertView *)a clickedButtonAtIndex:(NSInteger)index {
+    [self.tableView setEditing:NO animated:YES];
+    NSString *cid = self.removing;
+    if (index == a.cancelButtonIndex || !cid.length) return;
+    BG(^{
+        NSString *error = nil, *second = nil;
+        NSString *token = [CAI token];
+        /* the website makes both calls; one succeeding is enough */
+        id recent = [CAI send:@"PUT" url:[NSString stringWithFormat:@"https://neo.character.ai/chats/recent/%@/hide", cid]
+                         body:nil token:token error:&error];
+        NSDictionary *history = typed([CAI json:@"https://plus.character.ai/chat/history/hide/"
+            body:@{@"character_external_id": cid} token:token error:&second], [NSDictionary class]);
+        BOOL ok = recent || [str(history[@"status"]) isEqual:@"OK"];
+        UI(^{
+            if (!ok) { alert(error ?: second ?: @"Could not remove the chat."); return; }
+            NSMutableArray *left = [NSMutableArray array];
+            for (NSDictionary *chat in self.chats)
+                if (![str(chat[@"character_id"]) isEqual:cid]) [left addObject:chat];
+            self.chats = left;
+            [self.tableView reloadData];
+        });
+    });
+}
 @end
 
 /* ---------- Discover and search ---------- */
-
-static NSString *escape(NSString *s) {
-    return CFBridgingRelease(CFURLCreateStringByAddingPercentEscapes(NULL, (__bridge CFStringRef)s, NULL,
-        CFSTR("!*'();:@&=+$,/?%#[]{}\"<>\\^`| "), kCFStringEncodingUTF8));
-}
 
 @interface DiscoverVC : UITableViewController <UISearchBarDelegate, UIAlertViewDelegate>
 @property (nonatomic, strong) NSArray *sections; /* @[@[title, characters]] */
 @property (nonatomic, strong) NSArray *home;
 @property (nonatomic, strong) UISearchBar *searchBar;
-@property (nonatomic, strong) NSDictionary *picked;
 @property (nonatomic) NSInteger search;
 @property (nonatomic) BOOL forYou; /* the "For You" tab: same feed as the website */
 @property (nonatomic, copy) NSString *cursor;
@@ -592,14 +1491,8 @@ static NSString *escape(NSString *s) {
 - (void)tableView:(UITableView *)t didSelectRowAtIndexPath:(NSIndexPath *)p {
     [t deselectRowAtIndexPath:p animated:YES];
     [self.searchBar resignFirstResponder];
-    self.picked = [self person:p];
-    NSString *about = str(self.picked[@"title"]).length ? str(self.picked[@"title"]) : str(self.picked[@"greeting"]);
-    about = plain(about);
-    if (about.length > 250) about = [[about substringToIndex:250] stringByAppendingString:@"…"];
-    UIAlertView *a = [[UIAlertView alloc] initWithTitle:[self name:self.picked] message:about delegate:self
-        cancelButtonTitle:@"Cancel" otherButtonTitles:@"Chat", nil];
-    a.tag = 1;
-    [a show];
+    NSDictionary *c = [self person:p];
+    showCharacter(self, str(c[@"external_id"]), [self name:c], str(c[@"avatar_file_name"]), c);
 }
 
 - (void)link {
@@ -612,11 +1505,6 @@ static NSString *escape(NSString *s) {
 
 - (void)alertView:(UIAlertView *)a clickedButtonAtIndex:(NSInteger)index {
     if (index == a.cancelButtonIndex) return;
-    if (a.tag == 1) {
-        NSString *cid = str(self.picked[@"external_id"]);
-        if (cid.length) startChat(self, cid, [self name:self.picked], str(self.picked[@"avatar_file_name"]));
-        return;
-    }
     NSString *cid = [[a textFieldAtIndex:0].text stringByTrimmingCharactersInSet:
                      [NSCharacterSet whitespaceAndNewlineCharacterSet]];
     cid = [[cid componentsSeparatedByString:@"?"][0] lastPathComponent];
@@ -624,11 +1512,469 @@ static NSString *escape(NSString *s) {
 }
 @end
 
-/* Tab icon drawn in code (bubble or magnifier) */
-static UIImage *tabIcon(int kind) { /* 0 bubble, 1 magnifier, 2 star */
+/* ---------- Creating characters ---------- */
+
+/* Square picture, small enough to upload from an old phone */
+static NSData *avatarJPEG(UIImage *image) {
+    CGFloat side = 400, scale = side / MIN(image.size.width, image.size.height);
+    CGSize s = CGSizeMake(image.size.width * scale, image.size.height * scale);
+    UIGraphicsBeginImageContextWithOptions(CGSizeMake(side, side), YES, 1);
+    [image drawInRect:CGRectMake((side - s.width) / 2, (side - s.height) / 2, s.width, s.height)];
+    UIImage *square = UIGraphicsGetImageFromCurrentImageContext();
+    UIGraphicsEndImageContext();
+    return UIImageJPEGRepresentation(square, 0.85);
+}
+
+@interface CreateVC : UITableViewController <UITextFieldDelegate, UINavigationControllerDelegate,
+    UIImagePickerControllerDelegate>
+@property (nonatomic, strong) UITextField *name, *tagline;
+@property (nonatomic, strong) UITextView *greeting, *about, *definition;
+@property (nonatomic, strong) UISegmentedControl *visibility;
+@property (nonatomic, strong) UIImage *picture;
+@property (nonatomic, copy) NSString *uploaded; /* path of the picture once sent */
+@end
+
+@implementation CreateVC
+- (UITextField *)line:(NSString *)hint {
+    UITextField *f = [[UITextField alloc] initWithFrame:CGRectMake(15, 0, self.view.bounds.size.width - 45, 44)];
+    f.autoresizingMask = UIViewAutoresizingFlexibleWidth;
+    f.contentVerticalAlignment = UIControlContentVerticalAlignmentCenter;
+    f.placeholder = hint;
+    f.delegate = self;
+    return f;
+}
+- (UITextView *)box {
+    UITextView *v = [[UITextView alloc] initWithFrame:CGRectMake(6, 4, self.view.bounds.size.width - 32, 92)];
+    v.autoresizingMask = UIViewAutoresizingFlexibleWidth;
+    v.font = [UIFont systemFontOfSize:15];
+    v.backgroundColor = [UIColor clearColor];
+    return v;
+}
+- (void)viewDidLoad {
+    [super viewDidLoad];
+    self.title = @"New character";
+    self.name = [self line:@"Name (3 to 20 characters)"];
+    self.tagline = [self line:@"Short line (optional)"];
+    self.greeting = [self box];
+    self.about = [self box];
+    self.definition = [self box];
+    self.visibility = [[UISegmentedControl alloc] initWithItems:@[@"Private", @"Unlisted", @"Public"]];
+    self.visibility.selectedSegmentIndex = 0;
+    self.navigationItem.rightBarButtonItem = [[UIBarButtonItem alloc] initWithTitle:@"Create"
+        style:UIBarButtonItemStyleDone target:self action:@selector(create)];
+}
+- (BOOL)textFieldShouldReturn:(UITextField *)f { [f resignFirstResponder]; return NO; }
+- (void)scrollViewWillBeginDragging:(UIScrollView *)v { [self.view endEditing:YES]; }
+
+- (void)pick {
+    [self.view endEditing:YES];
+    UIImagePickerController *picker = [[UIImagePickerController alloc] init];
+    picker.sourceType = UIImagePickerControllerSourceTypePhotoLibrary;
+    picker.allowsEditing = YES; /* square crop */
+    picker.delegate = self;
+    [self presentViewController:picker animated:YES completion:nil];
+}
+- (void)imagePickerController:(UIImagePickerController *)picker didFinishPickingMediaWithInfo:(NSDictionary *)info {
+    self.picture = info[UIImagePickerControllerEditedImage] ?: info[UIImagePickerControllerOriginalImage];
+    self.uploaded = nil;
+    [self dismissViewControllerAnimated:YES completion:nil];
+    [self.tableView reloadData];
+}
+- (void)imagePickerControllerDidCancel:(UIImagePickerController *)picker {
+    [self dismissViewControllerAnimated:YES completion:nil];
+}
+
+- (void)busy:(BOOL)busy {
+    self.view.userInteractionEnabled = !busy;
+    self.navigationItem.rightBarButtonItem.enabled = !busy;
+    [UIApplication sharedApplication].networkActivityIndicatorVisible = busy;
+}
+
+- (void)create {
+    [self.view endEditing:YES];
+    NSString *name = trim(self.name.text), *tagline = trim(self.tagline.text), *greeting = trim(self.greeting.text);
+    NSString *about = trim(self.about.text), *definition = trim(self.definition.text);
+    if (name.length < 3 || name.length > 20) { alert(@"The name needs 3 to 20 characters."); return; }
+    if (greeting.length < 3 || greeting.length > 4096) { alert(@"The greeting needs 3 to 4096 characters."); return; }
+    if (tagline.length && (tagline.length < 3 || tagline.length > 50)) {
+        alert(@"The short line needs 3 to 50 characters."); return;
+    }
+    if (about.length > 500) { alert(@"The description is limited to 500 characters."); return; }
+    if (definition.length > 32000) { alert(@"The definition is limited to 32000 characters."); return; }
+    NSString *visibility = @[@"PRIVATE", @"UNLISTED", @"PUBLIC"][self.visibility.selectedSegmentIndex];
+    NSData *jpeg = self.picture && !self.uploaded ? avatarJPEG(self.picture) : nil;
+    NSString *done = self.uploaded;
+    [self busy:YES];
+    BG(^{
+        NSString *error = nil, *token = [CAI token];
+        NSString *avatar = jpeg ? [CAI uploadAvatar:jpeg token:token error:&error] : done;
+        NSDictionary *character = nil;
+        if (!jpeg || avatar) {
+            NSDictionary *body = @{@"avatar_rel_path": avatar ?: @"", @"base_img_prompt": @"", @"categories": @[],
+                @"copyable": @NO, @"default_voice_id": @"", @"definition": definition, @"description": about,
+                @"greeting": greeting, @"identifier": [@"id:" stringByAppendingString:[CAI uuid]],
+                @"img_gen_enabled": @NO, @"name": name, @"strip_img_prompt_from_msg": @NO, @"title": tagline,
+                @"visibility": visibility, @"voice_id": @""};
+            NSDictionary *j = typed([CAI json:@"https://neo.character.ai/character/v1/create_character"
+                                         body:body token:token error:&error], [NSDictionary class]);
+            /* only after a clear refusal, so nothing gets created twice */
+            if (!j && [error rangeOfString:@"(HTTP 4"].location != NSNotFound)
+                j = typed([CAI json:@"https://plus.character.ai/chat/character/create/"
+                               body:body token:token error:&error], [NSDictionary class]);
+            character = typed(j[@"character"], [NSDictionary class]);
+            if (j && !character)
+                error = str(j[@"error"]).length ? str(j[@"error"]) : @"Character.AI did not create the character.";
+        }
+        UI(^{
+            [self busy:NO];
+            self.uploaded = avatar;
+            if (!character) { alert(error ?: @"Not created."); return; }
+            /* show the new character in place of the form */
+            NSMutableArray *stack = [self.navigationController.viewControllers mutableCopy];
+            [stack removeLastObject];
+            CharacterVC *vc = [[CharacterVC alloc] initWithStyle:UITableViewStyleGrouped];
+            vc.characterID = str(character[@"external_id"]);
+            vc.info = character;
+            vc.name = name;
+            vc.avatar = avatar;
+            [stack addObject:vc];
+            [self.navigationController setViewControllers:stack animated:YES];
+        });
+    });
+}
+
+- (NSInteger)numberOfSectionsInTableView:(UITableView *)t { return 7; }
+- (NSInteger)tableView:(UITableView *)t numberOfRowsInSection:(NSInteger)s { return 1; }
+- (NSString *)tableView:(UITableView *)t titleForHeaderInSection:(NSInteger)s {
+    return @[@"Picture", @"Name", @"Tagline", @"Greeting (first message)", @"Description", @"Definition",
+             @"Who can talk to it"][s];
+}
+- (CGFloat)tableView:(UITableView *)t heightForRowAtIndexPath:(NSIndexPath *)p {
+    if (p.section == 0) return 90;
+    return p.section >= 3 && p.section <= 5 ? 100 : 44;
+}
+- (UITableViewCell *)tableView:(UITableView *)t cellForRowAtIndexPath:(NSIndexPath *)p {
+    UITableViewCell *cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:nil];
+    if (p.section == 0) {
+        cell.imageView.image = [Skin avatarPlaceholder];
+        if (self.picture) {
+            UIGraphicsBeginImageContextWithOptions(CGSizeMake(72, 72), NO, 0);
+            [self.picture drawInRect:CGRectMake(0, 0, 72, 72)];
+            cell.imageView.image = UIGraphicsGetImageFromCurrentImageContext();
+            UIGraphicsEndImageContext();
+        }
+        cell.textLabel.text = self.picture ? @"Change photo" : @"Choose a photo";
+        cell.textLabel.font = [UIFont boldSystemFontOfSize:16];
+        return cell;
+    }
+    cell.selectionStyle = UITableViewCellSelectionStyleNone;
+    NSArray *views = @[self.name, self.tagline, self.greeting, self.about, self.definition, self.visibility];
+    UIView *view = views[p.section - 1];
+    if (view == self.visibility) {
+        view.frame = CGRectMake(8, 7, t.bounds.size.width - 36, 30);
+        view.autoresizingMask = UIViewAutoresizingFlexibleWidth;
+    }
+    [cell.contentView addSubview:view];
+    return cell;
+}
+- (void)tableView:(UITableView *)t didSelectRowAtIndexPath:(NSIndexPath *)p {
+    [t deselectRowAtIndexPath:p animated:YES];
+    if (p.section == 0) [self pick];
+}
+@end
+
+/* The characters you made, private ones included */
+@interface MyCharactersVC : UITableViewController
+@property (nonatomic, strong) NSArray *characters;
+@end
+
+@implementation MyCharactersVC
+- (void)viewDidLoad {
+    [super viewDidLoad];
+    self.title = @"My characters";
+    self.tableView.rowHeight = 60;
+}
+- (void)viewWillAppear:(BOOL)animated {
+    [super viewWillAppear:animated];
+    BG(^{
+        NSString *error = nil;
+        NSDictionary *j = [CAI get:@"https://neo.character.ai/character/v1/get_characters_created_by_user?get_archived=false"
+                             token:[CAI token] error:&error];
+        NSArray *list = typed(j[@"characters"], [NSArray class]);
+        UI(^{
+            if (!list) { alert(error ?: @"Could not load your characters."); return; }
+            self.characters = list;
+            [self.tableView reloadData];
+        });
+    });
+}
+- (NSInteger)tableView:(UITableView *)t numberOfRowsInSection:(NSInteger)s { return self.characters.count; }
+- (UITableViewCell *)tableView:(UITableView *)t cellForRowAtIndexPath:(NSIndexPath *)p {
+    NSDictionary *c = typed(self.characters[p.row], [NSDictionary class]);
+    NSString *name = str(c[@"participant__name"]).length ? str(c[@"participant__name"]) : str(c[@"name"]);
+    return personCell(t, name, plain(str(c[@"title"])), str(c[@"avatar_file_name"]));
+}
+- (void)tableView:(UITableView *)t didSelectRowAtIndexPath:(NSIndexPath *)p {
+    [t deselectRowAtIndexPath:p animated:YES];
+    NSDictionary *c = typed(self.characters[p.row], [NSDictionary class]);
+    showCharacter(self, str(c[@"external_id"]), str(c[@"participant__name"]), str(c[@"avatar_file_name"]), c);
+}
+@end
+
+/* ---------- Me ---------- */
+static NSString *version(void) {
+    return [[NSBundle mainBundle] objectForInfoDictionaryKey:@"CFBundleShortVersionString"];
+}
+static NSString *sha256(NSData *data) {
+    unsigned char digest[CC_SHA256_DIGEST_LENGTH];
+    CC_SHA256(data.bytes, (CC_LONG)data.length, digest);
+    NSMutableString *hex = [NSMutableString string];
+    for (int i = 0; i < CC_SHA256_DIGEST_LENGTH; i++) [hex appendFormat:@"%02x", digest[i]];
+    return hex;
+}
+
+@interface MeVC : UITableViewController <UITextFieldDelegate, UIAlertViewDelegate>
+@property (nonatomic, strong) NSDictionary *update; /* release asset */
+@property (nonatomic, strong) UIDocumentInteractionController *opener;
+@property (nonatomic) BOOL checking;
+@property (nonatomic, strong) UITextField *name, *username;
+@property (nonatomic, strong) UITextView *bio;
+@property (nonatomic, copy) NSString *avatar, *avatarType, *savedUsername, *loadedToken;
+@end
+
+@implementation MeVC
+- (UITextField *)input {
+    UITextField *f = [[UITextField alloc] initWithFrame:CGRectMake(105, 0, self.view.bounds.size.width - 135, 44)];
+    f.autoresizingMask = UIViewAutoresizingFlexibleWidth;
+    f.contentVerticalAlignment = UIControlContentVerticalAlignmentCenter;
+    f.delegate = self;
+    return f;
+}
+- (void)viewDidLoad {
+    [super viewDidLoad];
+    self.title = @"Me";
+    self.name = [self input];
+    self.username = [self input];
+    self.username.autocapitalizationType = UITextAutocapitalizationTypeNone;
+    self.username.autocorrectionType = UITextAutocorrectionTypeNo;
+    self.bio = [[UITextView alloc] initWithFrame:CGRectMake(6, 4, self.view.bounds.size.width - 32, 112)];
+    self.bio.autoresizingMask = UIViewAutoresizingFlexibleWidth;
+    self.bio.font = [UIFont systemFontOfSize:15];
+    self.bio.backgroundColor = [UIColor clearColor];
+    self.navigationItem.rightBarButtonItem = [[UIBarButtonItem alloc] initWithTitle:@"Save"
+        style:UIBarButtonItemStyleBordered target:self action:@selector(save)];
+    self.navigationItem.rightBarButtonItem.enabled = NO;
+}
+- (BOOL)textFieldShouldReturn:(UITextField *)f { [f resignFirstResponder]; return NO; }
+- (void)scrollViewWillBeginDragging:(UIScrollView *)v { [self.view endEditing:YES]; }
+
+- (void)viewDidAppear:(BOOL)animated {
+    [super viewDidAppear:animated];
+    if (![[CAI token] isEqual:self.loadedToken]) [self load];
+}
+
+- (void)load {
+    NSString *token = [CAI token];
+    if (!token) return;
+    self.navigationItem.rightBarButtonItem.enabled = NO;
+    self.name.text = self.username.text = self.bio.text = @"";
+    self.tableView.tableHeaderView = nil;
+    BG(^{
+        NSString *error = nil;
+        NSDictionary *j = [CAI get:@"https://plus.character.ai/chat/user/" token:token error:&error];
+        NSDictionary *outer = typed(j[@"user"], [NSDictionary class]);
+        NSDictionary *user = typed(outer[@"user"], [NSDictionary class]);
+        NSDictionary *account = typed(user[@"account"], [NSDictionary class]);
+        NSString *username = str(user[@"username"]);
+        NSDictionary *pub = nil;
+        if (username.length)
+            pub = typed(typed([CAI json:@"https://plus.character.ai/chat/user/public/"
+                body:@{@"username": username} token:token error:&error], [NSDictionary class])[@"public_user"],
+                [NSDictionary class]);
+        NSString *(^first)(NSArray *) = ^NSString *(NSArray *values) {
+            for (id v in values) if (str(v).length) return v;
+            return @"";
+        };
+        NSString *name = first(@[str(account[@"name"]), str(outer[@"name"]), str(pub[@"name"])]);
+        NSString *bio = first(@[str(user[@"bio"]), str(outer[@"bio"]), str(pub[@"bio"])]);
+        NSString *avatar = first(@[str(account[@"avatar_file_name"]), str(pub[@"avatar_file_name"])]);
+        /* without the current bio, saving could erase it */
+        BOOL complete = username.length && (pub || user[@"bio"] || outer[@"bio"]);
+        UI(^{
+            if (!complete) { alert(error ?: @"Could not load your profile."); return; }
+            self.loadedToken = token;
+            self.savedUsername = username;
+            self.avatar = avatar;
+            self.avatarType = str(account[@"avatar_type"]);
+            self.name.text = name;
+            self.username.text = username;
+            self.bio.text = bio;
+            self.tableView.tableHeaderView = profileHeader(self.tableView.bounds.size.width, name,
+                [@"@" stringByAppendingString:username], avatar);
+            self.navigationItem.rightBarButtonItem.enabled = YES;
+        });
+    });
+}
+
+- (void)save {
+    [self.view endEditing:YES];
+    NSString *name = trim(self.name.text), *username = trim(self.username.text), *bio = self.bio.text ?: @"";
+    if (name.length < 2 || name.length > 50) { alert(@"The name needs 2 to 50 characters."); return; }
+    if (username.length < 2 || username.length > 20) { alert(@"The username needs 2 to 20 characters."); return; }
+    if (bio.length > 500) { alert(@"The bio is limited to 500 characters."); return; }
+    NSMutableDictionary *body = [@{@"name": name, @"username": username, @"bio": bio} mutableCopy];
+    /* send the current picture back so that it is kept */
+    if (self.avatar.length) {
+        body[@"avatar_type"] = self.avatarType.length ? self.avatarType : @"UPLOADED";
+        body[@"avatar_rel_path"] = self.avatar;
+    } else body[@"avatar_type"] = @"DEFAULT";
+    self.navigationItem.rightBarButtonItem.enabled = NO;
+    BG(^{
+        NSString *error = nil;
+        NSDictionary *j = typed([CAI json:@"https://plus.character.ai/chat/user/update/" body:body
+                                    token:[CAI token] error:&error], [NSDictionary class]);
+        NSString *status = str(j[@"status"]);
+        UI(^{
+            self.navigationItem.rightBarButtonItem.enabled = YES;
+            if (![status isEqual:@"OK"]) { alert(error ?: (status.length ? status : @"Not saved.")); return; }
+            self.savedUsername = username;
+            self.tableView.tableHeaderView = profileHeader(self.tableView.bounds.size.width, name,
+                [@"@" stringByAppendingString:username], self.avatar);
+            alert(@"Profile saved.");
+        });
+    });
+}
+
+- (NSInteger)numberOfSectionsInTableView:(UITableView *)t { return 4; }
+- (NSInteger)tableView:(UITableView *)t numberOfRowsInSection:(NSInteger)s {
+    return s == 0 ? 2 : (s == 1 ? 1 : (s == 2 ? 5 : 2));
+}
+- (NSString *)tableView:(UITableView *)t titleForHeaderInSection:(NSInteger)s {
+    return s == 1 ? @"Bio" : nil;
+}
+- (NSString *)tableView:(UITableView *)t titleForFooterInSection:(NSInteger)s {
+    return s == 3 ? [@"OldChat " stringByAppendingString:version()] : nil;
+}
+- (CGFloat)tableView:(UITableView *)t heightForRowAtIndexPath:(NSIndexPath *)p { return p.section == 1 ? 120 : 44; }
+- (UITableViewCell *)tableView:(UITableView *)t cellForRowAtIndexPath:(NSIndexPath *)p {
+    if (p.section == 2)
+        return buttonCell(t, @[@"Create a character", @"My characters", @"Personas", @"Lorebooks",
+                               @"View public profile"][p.row]);
+    if (p.section == 3) return buttonCell(t, p.row ? @"Change token" : @"Check for updates");
+    UITableViewCell *cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:nil];
+    cell.selectionStyle = UITableViewCellSelectionStyleNone;
+    if (p.section == 1) {
+        [cell.contentView addSubview:self.bio];
+    } else {
+        cell.textLabel.text = p.row ? @"Username" : @"Name";
+        cell.textLabel.font = [UIFont boldSystemFontOfSize:14];
+        [cell.contentView addSubview:p.row ? self.username : self.name];
+    }
+    return cell;
+}
+- (void)tableView:(UITableView *)t didSelectRowAtIndexPath:(NSIndexPath *)p {
+    [t deselectRowAtIndexPath:p animated:YES];
+    if (p.section < 2) return;
+    [self.view endEditing:YES];
+    if (p.section == 2) {
+        if (p.row == 4) { showUser(self, self.savedUsername); return; }
+        UITableViewController *vc;
+        if (p.row == 0) vc = [[CreateVC alloc] initWithStyle:UITableViewStyleGrouped];
+        else if (p.row == 1) vc = [[MyCharactersVC alloc] initWithStyle:UITableViewStylePlain];
+        else if (p.row == 2) vc = [[PersonasVC alloc] initWithStyle:UITableViewStyleGrouped];
+        else vc = [[LorebooksVC alloc] initWithStyle:UITableViewStylePlain];
+        [self.navigationController pushViewController:vc animated:YES];
+    } else if (p.row == 0) {
+        [self checkUpdate];
+    } else {
+        __weak MeVC *me = self;
+        askToken(self, ^{ [me load]; });
+    }
+}
+
+/* ---- Updates from the GitHub releases ---- */
+- (void)checkUpdate {
+    if (self.checking) return;
+    self.checking = YES;
+    [UIApplication sharedApplication].networkActivityIndicatorVisible = YES;
+    /* installed from the .deb (in /Applications) or from the .ipa */
+    NSString *bundle = [[[NSBundle mainBundle] bundlePath] lowercaseString];
+    NSString *kind = [bundle rangeOfString:@"/containers/"].location != NSNotFound ||
+        [bundle rangeOfString:@"/mobile/applications/"].location != NSNotFound ? @".ipa" : @".deb";
+    BG(^{
+        NSString *error = nil;
+        NSData *data = [CAI publicData:@"https://api.github.com/repos/myudreemurr-dev/Oldchat/releases/latest"
+                                 error:&error];
+        NSDictionary *release = data ? typed([NSJSONSerialization JSONObjectWithData:data options:0 error:NULL],
+                                             [NSDictionary class]) : nil;
+        NSString *latest = str(release[@"tag_name"]);
+        if ([latest hasPrefix:@"v"]) latest = [latest substringFromIndex:1];
+        NSDictionary *asset = nil;
+        for (id a in typed(release[@"assets"], [NSArray class]))
+            if ([str(typed(a, [NSDictionary class])[@"name"]) hasSuffix:kind]) asset = a;
+        NSString *date = str(release[@"published_at"]);
+        if (date.length > 10) date = [date substringToIndex:10];
+        UI(^{
+            self.checking = NO;
+            [UIApplication sharedApplication].networkActivityIndicatorVisible = NO;
+            if (!latest.length) { alert(error ?: @"No release found."); return; }
+            if ([latest compare:version() options:NSNumericSearch] != NSOrderedDescending) {
+                alert([NSString stringWithFormat:@"You have %@. Latest release: %@ (%@). Nothing to update.",
+                       version(), latest, date]);
+                return;
+            }
+            if (!asset) { alert(@"The new release has no file for this install."); return; }
+            self.update = asset;
+            [[[UIAlertView alloc] initWithTitle:[@"OldChat " stringByAppendingString:latest]
+                message:[@"Released " stringByAppendingString:date] delegate:self
+                cancelButtonTitle:@"Later" otherButtonTitles:@"Download", nil] show];
+        });
+    });
+}
+
+- (void)alertView:(UIAlertView *)a clickedButtonAtIndex:(NSInteger)index {
+    if (index == a.cancelButtonIndex || !self.update || self.checking) return;
+    self.checking = YES;
+    [UIApplication sharedApplication].networkActivityIndicatorVisible = YES;
+    NSString *url = str(self.update[@"browser_download_url"]), *digest = str(self.update[@"digest"]);
+    NSString *name = [str(self.update[@"name"]) lastPathComponent];
+    BG(^{
+        NSString *error = nil, *path = nil;
+        NSData *file = [url hasPrefix:@"https://github.com/myudreemurr-dev/"]
+            ? [CAI publicData:url error:&error] : nil;
+        if (file) {
+            /* the file must be exactly the one GitHub lists */
+            if (![[@"sha256:" stringByAppendingString:sha256(file)] isEqual:digest]) {
+                error = @"The download does not match its SHA-256. Nothing was saved.";
+            } else {
+                NSString *folder = [NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES)
+                                    firstObject];
+                path = [folder stringByAppendingPathComponent:name];
+                [[NSFileManager defaultManager] createDirectoryAtPath:folder withIntermediateDirectories:YES
+                                                           attributes:nil error:NULL];
+                if (![file writeToFile:path atomically:YES]) { path = nil; error = @"Could not save the file."; }
+            }
+        }
+        UI(^{
+            self.checking = NO;
+            [UIApplication sharedApplication].networkActivityIndicatorVisible = NO;
+            if (!path) { alert(error ?: @"Download failed."); return; }
+            self.opener = [UIDocumentInteractionController interactionControllerWithURL:[NSURL fileURLWithPath:path]];
+            if (![self.opener presentOpenInMenuFromRect:self.view.bounds inView:self.view.window animated:YES])
+                alert([@"Verified and saved. Open it with Filza:\n" stringByAppendingString:path]);
+        });
+    });
+}
+@end
+
+/* Tab icon drawn in code */
+static UIImage *tabIcon(int kind) { /* 0 bubble, 1 magnifier, 2 star, 3 person */
     UIGraphicsBeginImageContextWithOptions(CGSizeMake(28, 28), NO, 0);
     [[UIColor blackColor] set];
-    if (kind == 2) {
+    if (kind == 3) {
+        [[UIBezierPath bezierPathWithOvalInRect:CGRectMake(8, 2, 12, 12)] fill];
+        [[UIBezierPath bezierPathWithRoundedRect:CGRectMake(3, 16, 22, 11) cornerRadius:6] fill];
+    } else if (kind == 2) {
         UIBezierPath *star = [UIBezierPath bezierPath];
         for (int i = 0; i < 10; i++) {
             CGFloat r = i % 2 ? 5.5f : 13, a = -M_PI_2 + i * M_PI / 5;
@@ -674,7 +2020,8 @@ static UINavigationController *tab(UIViewController *vc, NSString *title, int ki
     forYou.forYou = YES;
     tabs.viewControllers = @[tab([[ChatsVC alloc] init], @"Chats", 0),
                              tab(forYou, @"For You", 2),
-                             tab([[DiscoverVC alloc] init], @"Discover", 1)];
+                             tab([[DiscoverVC alloc] init], @"Discover", 1),
+                             tab([[MeVC alloc] initWithStyle:UITableViewStyleGrouped], @"Me", 3)];
     if ([tabs.tabBar respondsToSelector:@selector(setTranslucent:)]) /* missing on iOS 6 */
         [tabs.tabBar setValue:@NO forKey:@"translucent"];
     self.window.rootViewController = tabs;

@@ -10,8 +10,15 @@
 + (id)json:(NSString *)url token:(NSString *)token error:(NSString **)error;
 /* Same, as a POST with a JSON body (nil body = GET). */
 + (id)json:(NSString *)url body:(NSDictionary *)body token:(NSString *)token error:(NSString **)error;
+/* Any method (PUT, PATCH...). An empty 2xx answer to a non-GET gives @{}. */
++ (id)send:(NSString *)method url:(NSString *)url body:(NSDictionary *)body token:(NSString *)token
+     error:(NSString **)error;
 /* Sends a WebSocket command; the handler returns YES when done. */
 + (BOOL)command:(NSDictionary *)command error:(NSString **)error
         handler:(BOOL (^)(NSDictionary *reply))handler;
+/* Uploads a JPEG as a character picture; returns its path on Character.AI. */
++ (NSString *)uploadAvatar:(NSData *)jpeg token:(NSString *)token error:(NSString **)error;
+/* Public download: no token is ever sent there. */
++ (NSData *)publicData:(NSString *)url error:(NSString **)error;
 + (NSString *)uuid;
 @end

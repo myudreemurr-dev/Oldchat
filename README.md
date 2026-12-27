@@ -13,11 +13,22 @@ are untested**: reports are welcome.
 
 ## Features
 - Recent chats, a For You tab, discover lists and character search
+- Multiline messages: Return adds a line, the Send button sends
+- Continue: tap the button with an empty field and the character goes on
+- Chat options: new chat, chat history, rename, chat model
+- Swipe a recent chat to remove it from the list
+- Character and creator profiles
+- Create a character, with a picture from your photos
+- Edit your own name, username and bio
+- Personas: create, edit, delete, default one or one per character
+- Lorebooks: search, read, and set one for a chat (experimental)
+- Update check against the GitHub releases, with SHA-256 verification
 - Character pictures (WebP is decoded with libwebp)
 - `*actions*`, `**bold**`, `_italic_`, `` `code` `` and `~~strike~~`
 - Old-school look, drawn entirely in code
 
-Not supported: voice, images inside messages, creating characters.
+Not supported: voice, images inside messages, editing characters, changing
+your profile picture.
 
 ## Install (jailbroken device)
 Download the files from the [Releases](../../releases) page.
@@ -51,7 +62,7 @@ request whose method is GET, then **Headers** > **Request Headers** >
 
 **In the app**
 Type or paste the token in the field and press **Go** on the keyboard. To change
-it later, open **Chats** and tap **Token** (top left).
+it later, open the **Me** tab and tap **Change token**.
 
 The token is stored unencrypted in the app's preferences on your device. If you
 think it leaked, sign out of character.ai, sign back in, and check that the new

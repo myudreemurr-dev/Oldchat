@@ -25,6 +25,51 @@
     return [s lowercaseString];
 }
 
++ (NSString *)uploadAvatar:(NSData *)jpeg token:(NSString *)token error:(NSString **)error {
+    NSString *mark = [@"OldChat-" stringByAppendingString:[self uuid]];
+    NSMutableData *body = [NSMutableData data];
+    [body appendData:[[NSString stringWithFormat:@"--%@\r\nContent-Disposition: form-data; name=\"image\"; "
+        @"filename=\"avatar.jpg\"\r\nContent-Type: image/jpeg\r\n\r\n", mark]
+        dataUsingEncoding:NSUTF8StringEncoding]];
+    [body appendData:jpeg];
+    [body appendData:[[NSString stringWithFormat:@"\r\n--%@--\r\n", mark] dataUsingEncoding:NSUTF8StringEncoding]];
+    NSMutableURLRequest *req = [NSMutableURLRequest requestWithURL:
+        [NSURL URLWithString:@"https://neo.character.ai/character/v1/upload_character_avatar"]
+        cachePolicy:NSURLRequestReloadIgnoringLocalCacheData timeoutInterval:60];
+    req.HTTPMethod = @"POST";
+    req.HTTPBody = body;
+    [req setValue:[@"Token " stringByAppendingString:token ?: @""] forHTTPHeaderField:@"Authorization"];
+    [req setValue:AGENT forHTTPHeaderField:@"User-Agent"];
+    [req setValue:[@"multipart/form-data; boundary=" stringByAppendingString:mark]
+        forHTTPHeaderField:@"Content-Type"];
+    NSHTTPURLResponse *resp = nil;
+    NSError *err = nil;
+    NSData *data = [NSURLConnection sendSynchronousRequest:req returningResponse:&resp error:&err];
+    id json = data ? [NSJSONSerialization JSONObjectWithData:data options:0 error:NULL] : nil;
+    id path = [json isKindOfClass:[NSDictionary class]] ? json[@"value"] : nil;
+    if (resp.statusCode / 100 != 2 || ![path isKindOfClass:[NSString class]] || ![path length]) {
+        *error = data ? [NSString stringWithFormat:@"The picture was refused (HTTP %ld).", (long)resp.statusCode]
+                      : [NSString stringWithFormat:@"Network: %@", err.localizedDescription];
+        return nil;
+    }
+    return path;
+}
+
++ (NSData *)publicData:(NSString *)url error:(NSString **)error {
+    NSMutableURLRequest *req = [NSMutableURLRequest requestWithURL:[NSURL URLWithString:url]
+        cachePolicy:NSURLRequestReloadIgnoringLocalCacheData timeoutInterval:60];
+    [req setValue:AGENT forHTTPHeaderField:@"User-Agent"];
+    NSHTTPURLResponse *resp = nil;
+    NSError *err = nil;
+    NSData *data = [NSURLConnection sendSynchronousRequest:req returningResponse:&resp error:&err];
+    if (!data || resp.statusCode != 200) {
+        *error = data ? [NSString stringWithFormat:@"GitHub answered HTTP %ld.", (long)resp.statusCode]
+                      : [NSString stringWithFormat:@"Network: %@", err.localizedDescription];
+        return nil;
+    }
+    return data;
+}
+
 + (NSDictionary *)get:(NSString *)url token:(NSString *)token error:(NSString **)error {
     id json = [self json:url token:token error:error];
     if (json && ![json isKindOfClass:[NSDictionary class]]) {
@@ -39,12 +84,17 @@
 }
 
 + (id)json:(NSString *)url body:(NSDictionary *)body token:(NSString *)token error:(NSString **)error {
+    return [self send:body ? @"POST" : @"GET" url:url body:body token:token error:error];
+}
+
++ (id)send:(NSString *)method url:(NSString *)url body:(NSDictionary *)body token:(NSString *)token
+     error:(NSString **)error {
     NSMutableURLRequest *req = [NSMutableURLRequest requestWithURL:[NSURL URLWithString:url]
         cachePolicy:NSURLRequestReloadIgnoringLocalCacheData timeoutInterval:30];
+    req.HTTPMethod = method;
     [req setValue:[@"Token " stringByAppendingString:token ?: @""] forHTTPHeaderField:@"Authorization"];
     [req setValue:AGENT forHTTPHeaderField:@"User-Agent"];
     if (body) {
-        req.HTTPMethod = @"POST";
         req.HTTPBody = [NSJSONSerialization dataWithJSONObject:body options:0 error:NULL];
         [req setValue:@"application/json" forHTTPHeaderField:@"Content-Type"];
     }
@@ -62,8 +112,14 @@
         return nil;
     }
     id json = [NSJSONSerialization JSONObjectWithData:data options:0 error:NULL];
-    if (resp.statusCode != 200 || !json) {
-        *error = [NSString stringWithFormat:@"Unexpected answer (HTTP %ld).", (long)resp.statusCode];
+    BOOL success = resp.statusCode >= 200 && resp.statusCode < 300;
+    if (success && !json && ![method isEqual:@"GET"]) json = @{};
+    if (!success || !json) {
+        NSString *why = @"";
+        if ([json isKindOfClass:[NSDictionary class]])
+            for (NSString *k in @[@"comment", @"error", @"message"])
+                if ([json[k] isKindOfClass:[NSString class]]) { why = json[k]; break; }
+        *error = [NSString stringWithFormat:@"Unexpected answer (HTTP %ld). %@", (long)resp.statusCode, why];
         return nil;
     }
     return json;
