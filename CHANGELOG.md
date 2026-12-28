@@ -1,5 +1,8 @@
 # Changelog
 
+## 1.0
+- First 1.0 release: same features as 0.26
+
 ## 0.26
 - Dark theme (Me tab)
 - Search in recent chats
