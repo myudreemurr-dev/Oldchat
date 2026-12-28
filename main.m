@@ -443,7 +443,11 @@ static void showUser(UIViewController *from, NSString *username) {
 static void showLorebook(UIViewController *from, NSString *lorebook, NSString *chat, NSDictionary *info);
 
 /* A character: what it says about itself, its creator, and a Chat button */
-@interface CharacterVC : UITableViewController
+@interface CharacterVC : UITableViewController <UIAlertViewDelegate>
+@property (nonatomic, copy) NSString *savedFolder, *savedText;
+@property (nonatomic, strong) UIImage *savedPicture;
+@property (nonatomic, strong) UIDocumentInteractionController *opener;
+@property (nonatomic) BOOL saving;
 @property (nonatomic, copy) NSString *characterID, *name, *avatar;
 @property (nonatomic, strong) NSDictionary *info;
 @property (nonatomic, strong) NSArray *texts; /* @[@[title, text]] */
@@ -486,11 +490,107 @@ static void showLorebook(UIViewController *from, NSString *lorebook, NSString *c
     [self.tableView reloadData];
 }
 
-/* sections: Chat button (and the lorebook if any), the texts, then the creator */
+/* Writes the picture and a text file with everything the server shows of this character */
+- (void)save {
+    if (self.saving) return;
+    self.saving = YES;
+    [UIApplication sharedApplication].networkActivityIndicatorVisible = YES;
+    NSString *cid = self.characterID ?: @"", *name = self.name, *avatar = self.avatar;
+    BG(^{
+        NSString *error = nil, *token = [CAI token];
+        NSDictionary *j = typed([CAI json:@"https://neo.character.ai/character/v1/get_character_info"
+            body:@{@"external_id": cid} token:token error:&error], [NSDictionary class]);
+        NSMutableDictionary *c = [typed(j[@"character"], [NSDictionary class]) mutableCopy];
+        /* the definition is not always in the first answer */
+        if (c.count && !str(c[@"definition"]).length) {
+            NSString *ignored = nil;
+            NSDictionary *more = typed([CAI json:@"https://plus.character.ai/chat/character/info/"
+                body:@{@"external_id": cid} token:token error:&ignored], [NSDictionary class]);
+            NSString *definition = str(typed(more[@"character"], [NSDictionary class])[@"definition"]);
+            if (definition.length) c[@"definition"] = definition;
+        }
+        NSString *folder = nil, *file = nil;
+        UIImage *picture = nil;
+        if (c.count) {
+            NSString *title = str(c[@"participant__name"]).length ? str(c[@"participant__name"])
+                : str(c[@"name"]).length ? str(c[@"name"]) : name ?: @"character";
+            NSString *safe = [[title componentsSeparatedByCharactersInSet:
+                [NSCharacterSet characterSetWithCharactersInString:@"/\\:?*\"<>|.\n"]]
+                componentsJoinedByString:@" "];
+            safe = trim(safe);
+            if (safe.length > 40) safe = [safe substringToIndex:
+                [safe rangeOfComposedCharacterSequenceAtIndex:40].location];
+            if (!safe.length) safe = @"character";
+            /* two characters can share a name */
+            NSString *unique = [safe stringByAppendingFormat:@" %@",
+                [cid substringToIndex:MIN((NSUInteger)6, cid.length)]];
+            folder = [[[NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES)
+                firstObject] stringByAppendingPathComponent:@"OldChat"] stringByAppendingPathComponent:unique];
+            [[NSFileManager defaultManager] createDirectoryAtPath:folder
+                withIntermediateDirectories:YES attributes:nil error:NULL];
+
+            NSMutableString *text = [NSMutableString stringWithFormat:@"Name: %@\n", title];
+            if (str(c[@"user__username"]).length) [text appendFormat:@"Creator: @%@\n", str(c[@"user__username"])];
+            [text appendFormat:@"Link: https://character.ai/chat/%@\n", cid];
+            for (NSArray *pair in @[@[@"TAGLINE", @"title"], @[@"DESCRIPTION", @"description"],
+                                    @[@"GREETING", @"greeting"], @[@"DEFINITION (personality)", @"definition"]]) {
+                NSString *value = str(c[pair[1]]);
+                [text appendFormat:@"\n=== %@ ===\n%@\n", pair[0],
+                    value.length ? value : @"(not provided: empty, or kept private by the creator)"];
+            }
+            file = [folder stringByAppendingPathComponent:[safe stringByAppendingString:@".txt"]];
+            if (![text writeToFile:file atomically:YES encoding:NSUTF8StringEncoding error:NULL]) file = nil;
+            picture = [Skin picture:str(c[@"avatar_file_name"]).length ? str(c[@"avatar_file_name"]) : avatar];
+            if (picture) [UIImageJPEGRepresentation(picture, 0.95)
+                writeToFile:[folder stringByAppendingPathComponent:[safe stringByAppendingString:@".jpg"]]
+                 atomically:YES];
+        }
+        UI(^{
+            self.saving = NO;
+            [UIApplication sharedApplication].networkActivityIndicatorVisible = NO;
+            if (!file) { alert(error ?: @"Could not save this character."); return; }
+            self.savedFolder = folder;
+            self.savedText = file;
+            self.savedPicture = picture;
+            UIAlertView *a = [[UIAlertView alloc] initWithTitle:@"Saved"
+                message:[NSString stringWithFormat:@"%@%@", picture ? @"" : @"The picture could not be downloaded. ",
+                    folder] delegate:self cancelButtonTitle:@"OK" otherButtonTitles:@"Open in Filza",
+                @"Send text to\u2026", nil];
+            if (picture) [a addButtonWithTitle:@"Picture to Photos"];
+            [a show];
+        });
+    });
+}
+
+- (void)alertView:(UIAlertView *)a clickedButtonAtIndex:(NSInteger)index {
+    NSString *choice = [a buttonTitleAtIndex:index];
+    if ([choice isEqual:@"Open in Filza"]) {
+        NSURL *url = [NSURL URLWithString:[@"filza://view" stringByAppendingString:
+            [self.savedFolder stringByAddingPercentEscapesUsingEncoding:NSUTF8StringEncoding]]];
+        if (![[UIApplication sharedApplication] openURL:url]) alert(@"Filza did not open.");
+    } else if ([choice hasPrefix:@"Send text"]) {
+        self.opener = [UIDocumentInteractionController interactionControllerWithURL:
+            [NSURL fileURLWithPath:self.savedText]];
+        if (![self.opener presentOpenInMenuFromRect:self.view.bounds inView:self.view animated:YES])
+            alert(@"No app can take this file.");
+    } else if ([choice isEqual:@"Picture to Photos"]) {
+        UIImageWriteToSavedPhotosAlbum(self.savedPicture, self,
+            @selector(image:didFinishSavingWithError:contextInfo:), NULL);
+    }
+}
+- (void)image:(UIImage *)image didFinishSavingWithError:(NSError *)error contextInfo:(void *)info {
+    alert(error ? error.localizedDescription : @"Picture added to your photos.");
+}
+
+/* sections: Chat, lorebook if any and Save; the texts; then the creator */
+- (NSArray *)buttons {
+    return str(self.info[@"lorebook_id"]).length ? @[@"Chat", @"Lorebook", @"Save character"]
+                                                 : @[@"Chat", @"Save character"];
+}
 - (NSInteger)numberOfSectionsInTableView:(UITableView *)t { return self.texts.count + 2; }
 - (NSInteger)tableView:(UITableView *)t numberOfRowsInSection:(NSInteger)s {
     if (s == (NSInteger)self.texts.count + 1) return str(self.info[@"user__username"]).length ? 1 : 0;
-    if (s == 0) return str(self.info[@"lorebook_id"]).length ? 2 : 1;
+    if (s == 0) return [self buttons].count;
     return 1;
 }
 - (NSString *)tableView:(UITableView *)t titleForHeaderInSection:(NSInteger)s {
@@ -503,13 +603,15 @@ static void showLorebook(UIViewController *from, NSString *lorebook, NSString *c
     return 44;
 }
 - (UITableViewCell *)tableView:(UITableView *)t cellForRowAtIndexPath:(NSIndexPath *)p {
-    if (p.section == 0) return buttonCell(t, p.row ? @"Lorebook" : @"Chat");
+    if (p.section == 0) return buttonCell(t, [self buttons][p.row]);
     if (p.section <= (NSInteger)self.texts.count) return textCell(t, self.texts[p.section - 1][1]);
     return buttonCell(t, [@"@" stringByAppendingString:str(self.info[@"user__username"])]);
 }
 - (void)tableView:(UITableView *)t didSelectRowAtIndexPath:(NSIndexPath *)p {
     [t deselectRowAtIndexPath:p animated:YES];
-    if (p.section == 0 && p.row) showLorebook(self, str(self.info[@"lorebook_id"]), nil, nil);
+    NSString *button = p.section ? nil : [self buttons][p.row];
+    if ([button isEqual:@"Lorebook"]) showLorebook(self, str(self.info[@"lorebook_id"]), nil, nil);
+    else if ([button isEqual:@"Save character"]) [self save];
     else if (p.section == 0) startChat(self, self.characterID, self.name, self.avatar);
     else if (p.section > (NSInteger)self.texts.count) showUser(self, str(self.info[@"user__username"]));
 }

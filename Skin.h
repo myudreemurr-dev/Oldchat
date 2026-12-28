@@ -13,5 +13,7 @@
 /* Loads an avatar (cached) and calls done on the main thread. */
 /* 80-point version for profile pages */
 + (void)bigAvatar:(NSString *)file done:(void (^)(UIImage *))done;
+/* Full picture, downloaded now. Blocking. */
++ (UIImage *)picture:(NSString *)file;
 + (void)avatar:(NSString *)file done:(void (^)(UIImage *image))done;
 @end

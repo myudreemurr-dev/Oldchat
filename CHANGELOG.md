@@ -1,5 +1,8 @@
 # Changelog
 
+## 0.23
+- Save a character from its profile: picture and text file
+
 ## 0.22
 - Chats, For You and Discover appear at once from a saved copy, then refresh
 - Sharper pictures on profile pages

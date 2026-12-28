@@ -43,6 +43,8 @@ A jailbreak is required. Reports are welcome in the
 - For You tab, discover lists and character search
 - For You and Discover show their last list while loading
 - Character and creator profiles
+- Save a character: picture and a .txt with tagline, description, greeting and
+  definition (only when Character.AI provides it: creators can keep it private)
 - Create a character, with a picture from your photos
 - List of your own characters, private ones included
 

@@ -217,6 +217,18 @@ static BOOL hasGlyph(CTFontRef font, const unichar *chars, CFIndex n) {
     });
 }
 
++ (UIImage *)picture:(NSString *)file {
+    if (!file.length || [file rangeOfString:@".."].location != NSNotFound) return nil;
+    NSString *path = [file stringByAddingPercentEscapesUsingEncoding:NSUTF8StringEncoding];
+    for (NSNumber *width in @[@400, @200, @80]) {
+        NSURL *url = [NSURL URLWithString:[NSString stringWithFormat:
+            @"https://characterai.io/i/%@/static/avatars/%@?anim=0", width, path]];
+        UIImage *image = decode([NSData dataWithContentsOfURL:url]);
+        if (image) return image;
+    }
+    return nil;
+}
+
 + (void)avatar:(NSString *)file done:(void (^)(UIImage *))done {
     [self avatar:file points:44 done:done];
 }
