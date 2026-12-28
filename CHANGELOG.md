@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.22
+- Chats, For You and Discover appear at once from a saved copy, then refresh
+- Sharper pictures on profile pages
+
 ## 0.21
 - The token is now kept in the iOS Keychain (an existing one is moved automatically)
 - The web cache is no longer written to disk

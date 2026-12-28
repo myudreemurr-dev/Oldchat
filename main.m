@@ -100,6 +100,26 @@ static void stopClock(void) {
     openedAt = nil;
 }
 
+/* ---------- Saved copies, shown at once while the fresh data loads ---------- */
+static NSString *saveFile(NSString *name) {
+    NSString *folder = [[NSSearchPathForDirectoriesInDomains(NSCachesDirectory, NSUserDomainMask, YES)
+        firstObject] stringByAppendingPathComponent:@"OldChat-saved"];
+    [[NSFileManager defaultManager] createDirectoryAtPath:folder withIntermediateDirectories:YES
+                                               attributes:nil error:NULL];
+    return [folder stringByAppendingPathComponent:[[NSString stringWithFormat:@"%@-%@.json",
+        [CAI accountID] ?: @"", name] stringByReplacingOccurrencesOfString:@"/" withString:@"_"]];
+}
+static void saveJSON(NSString *name, id value) {
+    if (![NSJSONSerialization isValidJSONObject:value]) return;
+    [[NSJSONSerialization dataWithJSONObject:value options:0 error:NULL] writeToFile:saveFile(name)
+        options:NSDataWritingAtomic | NSDataWritingFileProtectionCompleteUntilFirstUserAuthentication error:NULL];
+}
+static id savedJSON(NSString *name) {
+    NSData *data = [NSData dataWithContentsOfFile:saveFile(name)];
+    return data ? [NSJSONSerialization JSONObjectWithData:data options:NSJSONReadingMutableContainers
+                                                    error:NULL] : nil;
+}
+
 /* Markdown-like text to what the labels display */
 static NSAttributedString *rich(NSString *raw, CGFloat size, UIColor *color) {
     NSUInteger n = raw.length;
@@ -340,7 +360,7 @@ static UIView *profileHeader(CGFloat width, NSString *name, NSString *detail, NS
     face.image = [Skin avatarPlaceholder];
     face.autoresizingMask = UIViewAutoresizingFlexibleLeftMargin | UIViewAutoresizingFlexibleRightMargin;
     [view addSubview:face];
-    [Skin avatar:avatar done:^(UIImage *image) { face.image = image; }];
+    [Skin bigAvatar:avatar done:^(UIImage *image) { face.image = image; }];
     NSArray *lines = @[name ?: @"", detail ?: @""];
     for (int i = 0; i < 2; i++) {
         UILabel *l = [[UILabel alloc] initWithFrame:CGRectMake(10, 98 + i * 26, width - 20, i ? 20 : 26)];
@@ -1050,6 +1070,7 @@ static void showLorebooks(UIViewController *from, NSString *chat) {
 @property (nonatomic, copy) NSString *lorebook; /* of the chat or else of the character */
 @property (nonatomic) CGFloat keyboardTop; /* 0 = keyboard hidden */
 @property (nonatomic, strong) UIButton *button;
+@property (nonatomic) BOOL shown;
 @end
 
 @implementation ChatVC
@@ -1110,8 +1131,34 @@ static void showLorebooks(UIViewController *from, NSString *chat) {
         weakSelf.face = image;
         [weakSelf.table reloadData];
     }];
+    NSArray *saved = typed(savedJSON(self.chatID), [NSArray class]);
+    for (id m in saved)
+        if (typed(m, [NSDictionary class])) [self.messages addObject:[m mutableCopy]];
+    [self.table reloadData];
     [self load];
     [self findLorebook];
+}
+
+/* the last messages, for an instant display next time */
+- (void)keep {
+    NSMutableArray *list = [NSMutableArray array];
+    for (NSDictionary *m in self.messages) {
+        if (!m[@"turn"]) continue;
+        NSMutableDictionary *plainOne = [m mutableCopy];
+        [plainOne removeObjectsForKeys:@[@"rich", @"size", @"width"]];
+        [list addObject:plainOne];
+    }
+    if (list.count > 30) [list removeObjectsInRange:NSMakeRange(0, list.count - 30)];
+    saveJSON(self.chatID, list);
+}
+- (void)viewDidAppear:(BOOL)animated {
+    [super viewDidAppear:animated];
+    if (!self.shown) [self scrollDown];
+    self.shown = YES;
+}
+- (void)viewWillDisappear:(BOOL)animated {
+    [super viewWillDisappear:animated];
+    if (self.button.enabled) [self keep]; /* not in the middle of a reply */
 }
 
 - (void)findLorebook {
@@ -1234,6 +1281,7 @@ static NSMutableArray *page(NSString *chat, NSString *token, NSString **next, NS
             self.older = next;
             [self updateTop];
             [self refresh];
+            [self keep];
         });
     });
 }
@@ -1741,6 +1789,7 @@ static NSString *chatsFile(void) {
 @property (nonatomic) BOOL forYou; /* the "For You" tab: same feed as the website */
 @property (nonatomic, copy) NSString *cursor;
 @property (nonatomic) BOOL loading;
+@property (nonatomic) BOOL fetched;
 @end
 
 @implementation DiscoverVC
@@ -1762,8 +1811,18 @@ static NSString *chatsFile(void) {
 
 - (void)viewDidAppear:(BOOL)animated {
     [super viewDidAppear:animated];
-    if (!self.home.count && [CAI token]) [self load];
+    if ((!self.fetched || !self.home.count) && [CAI token]) {
+        NSArray *saved = typed(savedJSON([self saveName]), [NSArray class]);
+        if (!self.home.count && saved.count) {
+            self.home = saved;
+            [self show:saved];
+        }
+        self.fetched = YES;
+        [self load];
+    }
 }
+
+- (NSString *)saveName { return self.forYou ? @"foryou" : @"discover"; }
 
 - (void)show:(NSArray *)sections {
     self.sections = sections;
@@ -1800,6 +1859,7 @@ static NSString *chatsFile(void) {
             self.cursor = list.count > old.count ? typed(j[@"next_cursor"], [NSString class]) : nil;
             self.home = @[@[@"For you", list]];
             [self show:self.home];
+            if (!more) saveJSON([self saveName], self.home);
         });
     });
 }
@@ -1828,8 +1888,12 @@ static NSString *chatsFile(void) {
         }
         UI(^{
             [self.refreshControl endRefreshing];
-            self.home = found;
-            if (!self.searchBar.text.length) [self show:found];
+            /* keep the saved list when nothing came back */
+            if (found.count) {
+                self.home = found;
+                saveJSON([self saveName], found);
+                if (!self.searchBar.text.length) [self show:found];
+            }
             if (!found.count) alert(error ?: @"No characters to show. Try the search.");
         });
     });

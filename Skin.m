@@ -218,6 +218,12 @@ static BOOL hasGlyph(CTFontRef font, const unichar *chars, CFIndex n) {
 }
 
 + (void)avatar:(NSString *)file done:(void (^)(UIImage *))done {
+    [self avatar:file points:44 done:done];
+}
++ (void)bigAvatar:(NSString *)file done:(void (^)(UIImage *))done {
+    [self avatar:file points:80 done:done];
+}
++ (void)avatar:(NSString *)file points:(CGFloat)points done:(void (^)(UIImage *))done {
     if (!file.length || [file rangeOfString:@".."].location != NSNotFound) return;
     static NSCache *cache;
     static NSOperationQueue *queue;
@@ -227,38 +233,46 @@ static BOOL hasGlyph(CTFontRef font, const unichar *chars, CFIndex n) {
         queue = [[NSOperationQueue alloc] init];
         queue.maxConcurrentOperationCount = 3; /* go easy on the 4s */
     });
-    UIImage *known = [cache objectForKey:file];
+    BOOL big = points > 44;
+    NSString *key = big ? [@"big-" stringByAppendingString:file] : file;
+    UIImage *known = [cache objectForKey:key];
     if (known) { done(known); return; }
     NSString *path = [file stringByAddingPercentEscapesUsingEncoding:NSUTF8StringEncoding];
-    NSURL *url = [NSURL URLWithString:
-        [@"https://characterai.io/i/80/static/avatars/" stringByAppendingFormat:@"%@?anim=0", path ?: @""]];
     [queue addOperationWithBlock:^{
         /* kept on the phone after the first download */
         NSString *folder = [[NSSearchPathForDirectoriesInDomains(NSCachesDirectory, NSUserDomainMask, YES)
             firstObject] stringByAppendingPathComponent:@"OldChat-avatars"];
-        NSString *saved = [folder stringByAppendingPathComponent:
-            [file stringByReplacingOccurrencesOfString:@"/" withString:@"_"]];
-        NSData *data = [NSData dataWithContentsOfFile:saved];
-        UIImage *raw = decode(data);
-        if (!raw) {
-            /* public picture: the token is not sent */
-            data = [NSURLConnection sendSynchronousRequest:[NSURLRequest requestWithURL:url]
-                                         returningResponse:NULL error:NULL];
-            raw = decode(data);
-            if (raw) {
-                [[NSFileManager defaultManager] createDirectoryAtPath:folder
-                    withIntermediateDirectories:YES attributes:nil error:NULL];
-                [data writeToFile:saved atomically:YES];
+        UIImage *raw = nil;
+        /* the larger size first for profiles, the small one if that fails */
+        for (NSNumber *width in big ? @[@200, @80] : @[@80]) {
+            NSString *name = [file stringByReplacingOccurrencesOfString:@"/" withString:@"_"];
+            if (width.intValue > 80) name = [@"big-" stringByAppendingString:name];
+            NSString *saved = [folder stringByAppendingPathComponent:name];
+            raw = decode([NSData dataWithContentsOfFile:saved]);
+            if (!raw) {
+                /* public picture: the token is not sent */
+                NSURL *url = [NSURL URLWithString:[NSString stringWithFormat:
+                    @"https://characterai.io/i/%@/static/avatars/%@?anim=0", width, path ?: @""]];
+                NSData *data = [NSURLConnection sendSynchronousRequest:[NSURLRequest requestWithURL:url]
+                                                     returningResponse:NULL error:NULL];
+                raw = decode(data);
+                if (raw) {
+                    [[NSFileManager defaultManager] createDirectoryAtPath:folder
+                        withIntermediateDirectories:YES attributes:nil error:NULL];
+                    [data writeToFile:saved atomically:YES];
+                }
             }
+            if (raw) break;
         }
         if (!raw) return;
-        UIImage *round = draw(CGSizeMake(44, 44), ^(CGContextRef c) {
-            [[UIBezierPath bezierPathWithRoundedRect:CGRectMake(0, 0, 44, 44) cornerRadius:7] addClip];
-            CGFloat s = MAX(44 / raw.size.width, 44 / raw.size.height);
-            [raw drawInRect:CGRectMake((44 - raw.size.width * s) / 2, (44 - raw.size.height * s) / 2,
+        UIImage *round = draw(CGSizeMake(points, points), ^(CGContextRef c) {
+            [[UIBezierPath bezierPathWithRoundedRect:CGRectMake(0, 0, points, points)
+                                        cornerRadius:7 * points / 44] addClip];
+            CGFloat s = MAX(points / raw.size.width, points / raw.size.height);
+            [raw drawInRect:CGRectMake((points - raw.size.width * s) / 2, (points - raw.size.height * s) / 2,
                                        raw.size.width * s, raw.size.height * s)];
         });
-        [cache setObject:round forKey:file];
+        [cache setObject:round forKey:key];
         dispatch_async(dispatch_get_main_queue(), ^{ done(round); });
     }];
 }

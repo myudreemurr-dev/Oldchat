@@ -22,6 +22,7 @@ A jailbreak is required. Reports are welcome in the
 
 **Chatting**
 - Recent chats, with the last list shown right away at launch
+- Chats open at once with their last messages, then refresh
 - Older messages load when you scroll to the top
 - Multiline messages: Return adds a line, the Send button sends
 - Continue: tap the button with an empty field and the character goes on
@@ -40,6 +41,7 @@ A jailbreak is required. Reports are welcome in the
 
 **Discover and characters**
 - For You tab, discover lists and character search
+- For You and Discover show their last list while loading
 - Character and creator profiles
 - Create a character, with a picture from your photos
 - List of your own characters, private ones included
