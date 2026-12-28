@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.21
+- The token is now kept in the iOS Keychain (an existing one is moved automatically)
+- The web cache is no longer written to disk
+
 ## 0.20
 - Fixed: what was hiding could not be found at all
 

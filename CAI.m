@@ -8,14 +8,61 @@
 
 @implementation CAI
 
-+ (NSString *)token { return [[NSUserDefaults standardUserDefaults] stringForKey:@"token"]; }
+/* The token lives in the Keychain, encrypted by iOS. The preferences are only
+   used if this device's Keychain refuses to keep it. */
+static NSString *kept; /* read once per launch */
+
+static NSMutableDictionary *tokenItem(void) {
+    return [@{(__bridge id)kSecClass: (__bridge id)kSecClassGenericPassword,
+              (__bridge id)kSecAttrService: @"local.oldchat",
+              (__bridge id)kSecAttrAccount: @"token"} mutableCopy];
+}
+static NSString *keychainRead(void) {
+    NSMutableDictionary *q = tokenItem();
+    q[(__bridge id)kSecReturnData] = @YES;
+    q[(__bridge id)kSecMatchLimit] = (__bridge id)kSecMatchLimitOne;
+    CFTypeRef found = NULL;
+    if (SecItemCopyMatching((__bridge CFDictionaryRef)q, &found) != errSecSuccess) return nil;
+    NSData *data = CFBridgingRelease(found);
+    return [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
+}
+/* YES only if the value can be read back */
+static BOOL keychainWrite(NSString *token) {
+    SecItemDelete((__bridge CFDictionaryRef)tokenItem());
+    if (!token.length) return NO;
+    NSMutableDictionary *item = tokenItem();
+    item[(__bridge id)kSecValueData] = [token dataUsingEncoding:NSUTF8StringEncoding];
+    item[(__bridge id)kSecAttrAccessible] = (__bridge id)kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly;
+    if (SecItemAdd((__bridge CFDictionaryRef)item, NULL) != errSecSuccess) return NO;
+    return [keychainRead() isEqualToString:token];
+}
+/* the plain copy goes away only once the Keychain has it */
+static void storeToken(NSString *token) {
+    NSUserDefaults *d = [NSUserDefaults standardUserDefaults];
+    if (keychainWrite(token) || !token.length) [d removeObjectForKey:@"token"];
+    else [d setObject:token forKey:@"token"];
+    [d synchronize];
+    kept = [token copy];
+}
+
++ (NSString *)token {
+    @synchronized(self) {
+        if (!kept) {
+            /* left by an older version: move it, so nobody has to type it again */
+            NSString *plain = [[NSUserDefaults standardUserDefaults] stringForKey:@"token"];
+            if (plain) storeToken(plain);
+            else kept = keychainRead();
+        }
+        return kept;
+    }
+}
 + (NSString *)accountID { return [[NSUserDefaults standardUserDefaults] stringForKey:@"account"]; }
 
 + (void)saveToken:(NSString *)token accountID:(NSString *)accountID {
-    NSUserDefaults *d = [NSUserDefaults standardUserDefaults];
-    [d setObject:token forKey:@"token"];
-    [d setObject:accountID forKey:@"account"];
-    [d synchronize];
+    @synchronized(self) {
+        [[NSUserDefaults standardUserDefaults] setObject:accountID forKey:@"account"];
+        storeToken(token);
+    }
 }
 
 + (NSString *)uuid {

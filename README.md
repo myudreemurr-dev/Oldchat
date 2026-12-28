@@ -100,7 +100,10 @@ request whose method is GET, then **Headers** > **Request Headers** >
 Type or paste the token in the field and press **Go** on the keyboard. To change
 it later, open the **Me** tab and tap **Change token**.
 
-The token is stored unencrypted in the app's preferences on your device. If you
+Since 0.21 the token is kept in the iOS Keychain, and a token saved by an older
+version is moved there automatically. If the Keychain refuses it, it stays in the
+app's preferences, unencrypted. On a jailbroken device, other software with full
+access can still read it. If you
 think it leaked, sign out of character.ai, sign back in, and check that the new
 token is different.
 

@@ -2639,6 +2639,14 @@ static UINavigationController *tab(UIViewController *vc, NSString *title, int ki
 @end
 @implementation AppDelegate
 - (BOOL)application:(UIApplication *)app didFinishLaunchingWithOptions:(NSDictionary *)options {
+    /* no web cache on disk: older versions could leave the token in it */
+    NSString *web = [[NSSearchPathForDirectoriesInDomains(NSCachesDirectory, NSUserDomainMask, YES)
+        firstObject] stringByAppendingPathComponent:[[NSBundle mainBundle] bundleIdentifier]];
+    for (NSString *name in @[@"Cache.db", @"Cache.db-wal", @"Cache.db-shm", @"fsCachedData"])
+        [[NSFileManager defaultManager] removeItemAtPath:[web stringByAppendingPathComponent:name] error:NULL];
+    [NSURLCache setSharedURLCache:[[NSURLCache alloc] initWithMemoryCapacity:512 * 1024
+                                                                diskCapacity:0 diskPath:nil]];
+    [CAI token]; /* moves an old plain token right away */
     self.window = [[UIWindow alloc] initWithFrame:[UIScreen mainScreen].bounds];
     [Skin apply];
     UITabBarController *tabs = [[UITabBarController alloc] init];
