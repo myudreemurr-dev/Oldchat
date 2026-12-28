@@ -21,7 +21,7 @@ A jailbreak is required. Reports are welcome in the
 ## What is supported
 
 **Chatting**
-- Recent chats, with the last list shown right away at launch
+- Recent chats, with the last list shown right away at launch, and a search field
 - Chats open at once with their last messages, then refresh
 - Older messages load when you scroll to the top
 - Multiline messages: Return adds a line, the Send button sends
@@ -35,6 +35,7 @@ A jailbreak is required. Reports are welcome in the
 
 **Chat options**
 - New chat, chat history, rename, choose the model
+- Save the whole conversation as a text file
 - Pick a persona for this character
 - Lorebook, when the chat or character has one (experimental)
 - Swipe a recent chat to remove the character from the list
@@ -47,6 +48,7 @@ A jailbreak is required. Reports are welcome in the
   definition (only when Character.AI provides it: creators can keep it private)
 - Create a character, with a picture from your photos
 - List of your own characters, private ones included
+- Edit your own characters (experimental)
 
 **Your account**
 - Edit your name, username and bio
@@ -58,10 +60,9 @@ A jailbreak is required. Reports are welcome in the
 - Character pictures, kept on the phone after the first download
 - Clear cache button showing the space used (Me tab)
 - Special symbols that old iOS cannot show (bundled Noto fonts)
-- Old-school look
+- Old-school look, with an optional dark theme (Me tab)
 
-**Not supported:** voice, images inside messages, group chats, editing a
-character, creating or editing lorebooks, changing your profile picture.
+**Not supported:** voice, images inside messages, group chats, creating or editing lorebooks, changing your profile picture.
 
 ## Easter egg
 

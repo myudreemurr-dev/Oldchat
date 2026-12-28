@@ -150,6 +150,83 @@ static NSAttributedString *rich(NSString *raw, CGFloat size, UIColor *color) {
 }
 static NSString *plain(NSString *raw) { return [rich(raw, 12, [UIColor blackColor]) string]; }
 
+/* Documents/OldChat/<name id>, created if needed */
+static NSString *safeName(NSString *title) {
+    NSString *safe = trim([[title componentsSeparatedByCharactersInSet:
+        [NSCharacterSet characterSetWithCharactersInString:@"/\\:?*\"<>|.\n"]] componentsJoinedByString:@" "]);
+    if (safe.length > 40) safe = [safe substringToIndex:
+        [safe rangeOfComposedCharacterSequenceAtIndex:40].location];
+    return safe.length ? safe : @"character";
+}
+static NSString *exportFolder(NSString *title, NSString *cid) {
+    NSString *unique = [safeName(title) stringByAppendingFormat:@" %@",
+        [cid ?: @"" substringToIndex:MIN((NSUInteger)6, cid.length)]];
+    NSString *folder = [[[NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES)
+        firstObject] stringByAppendingPathComponent:@"OldChat"] stringByAppendingPathComponent:unique];
+    [[NSFileManager defaultManager] createDirectoryAtPath:folder withIntermediateDirectories:YES
+                                               attributes:nil error:NULL];
+    return folder;
+}
+
+/* What to do with a file that was just saved */
+@interface Exported : NSObject <UIAlertViewDelegate>
+@property (nonatomic, copy) NSString *folder, *file;
+@property (nonatomic, strong) UIImage *picture;
+@property (nonatomic, strong) UIView *view;
+@property (nonatomic, strong) UIDocumentInteractionController *opener;
+@end
+@implementation Exported
++ (void)show:(NSString *)folder file:(NSString *)file picture:(UIImage *)picture view:(UIView *)view
+        note:(NSString *)note {
+    static Exported *last; /* alerts and the menu do not keep their delegate */
+    last = [[Exported alloc] init];
+    last.folder = folder;
+    last.file = file;
+    last.picture = picture;
+    last.view = view;
+    UIAlertView *a = [[UIAlertView alloc] initWithTitle:@"Saved"
+        message:[(note ?: @"") stringByAppendingString:folder] delegate:last cancelButtonTitle:@"OK"
+        otherButtonTitles:@"Open in Filza", @"Send text to\u2026", nil];
+    if (picture) [a addButtonWithTitle:@"Picture to Photos"];
+    [a show];
+}
+- (void)alertView:(UIAlertView *)a clickedButtonAtIndex:(NSInteger)index {
+    NSString *choice = [a buttonTitleAtIndex:index];
+    if ([choice isEqual:@"Open in Filza"]) {
+        NSURL *url = [NSURL URLWithString:[@"filza://view" stringByAppendingString:
+            [self.folder stringByAddingPercentEscapesUsingEncoding:NSUTF8StringEncoding]]];
+        if (![[UIApplication sharedApplication] openURL:url]) alert(@"Filza did not open.");
+    } else if ([choice hasPrefix:@"Send text"]) {
+        self.opener = [UIDocumentInteractionController interactionControllerWithURL:
+            [NSURL fileURLWithPath:self.file]];
+        if (![self.opener presentOpenInMenuFromRect:self.view.bounds inView:self.view animated:YES])
+            alert(@"No app can take this file.");
+    } else if ([choice isEqual:@"Picture to Photos"]) {
+        UIImageWriteToSavedPhotosAlbum(self.picture, self,
+            @selector(image:didFinishSavingWithError:contextInfo:), NULL);
+    }
+}
+- (void)image:(UIImage *)image didFinishSavingWithError:(NSError *)error contextInfo:(void *)info {
+    alert(error ? error.localizedDescription : @"Picture added to your photos.");
+}
+@end
+
+/* Is this one of the signed-in person's characters? Blocking. */
+static BOOL isMine(NSString *cid, NSString *token) {
+    NSString *error = nil;
+    NSDictionary *j = [CAI get:@"https://neo.character.ai/character/v1/get_characters_created_by_user?get_archived=false"
+                         token:token error:&error];
+    for (id c in typed(j[@"characters"], [NSArray class]))
+        if ([str(typed(c, [NSDictionary class])[@"external_id"]) isEqual:cid]) return YES;
+    return NO;
+}
+/* The full record, the one the website's editor uses. Blocking. */
+static NSDictionary *fullCharacter(NSString *cid, BOOL mine, NSString *token, NSString **error) {
+    NSDictionary *j = typed([CAI json:@"https://neo.character.ai/character/v1/get_character"
+        body:@{@"external_id": cid, @"is_creator_view": @(mine)} token:token error:error], [NSDictionary class]);
+    return typed(j[@"character"], [NSDictionary class]);
+}
+
 static void flatLayout(UIViewController *vc) {
     if ([vc respondsToSelector:@selector(setEdgesForExtendedLayout:)])
         [vc setValue:@0 forKey:@"edgesForExtendedLayout"];
@@ -159,6 +236,63 @@ static void showCharacter(UIViewController *from, NSString *cid, NSString *name,
                           NSDictionary *info);
 
 /* ---------- Token ---------- */
+/* ---------- Theme ---------- */
+/* dark text becomes light, grey text a lighter grey */
+static UIColor *readable(UIColor *color) {
+    if (![Skin dark]) return color;
+    if (!color) return [Skin ink];
+    const CGFloat *c = CGColorGetComponents(color.CGColor);
+    size_t n = CGColorGetNumberOfComponents(color.CGColor);
+    CGFloat light = n >= 3 ? 0.3f * c[0] + 0.6f * c[1] + 0.1f * c[2] : c[0];
+    return light < 0.4f ? [Skin ink] : light < 0.6f ? [Skin faded] : color;
+}
+static void paint(UIView *view) {
+    for (UIView *v in view.subviews) {
+        if ([v isKindOfClass:[UILabel class]]) {
+            UILabel *l = (UILabel *)v;
+            l.textColor = readable(l.textColor);
+            l.backgroundColor = [UIColor clearColor];
+        } else if ([v isKindOfClass:[UITextField class]]) {
+            ((UITextField *)v).textColor = [Skin ink];
+            ((UITextField *)v).keyboardAppearance = UIKeyboardAppearanceAlert;
+        } else if ([v isKindOfClass:[UITextView class]]) {
+            ((UITextView *)v).textColor = [Skin ink];
+            ((UITextView *)v).keyboardAppearance = UIKeyboardAppearanceAlert;
+        }
+        if (![v isKindOfClass:[UITextField class]] && ![v isKindOfClass:[UIControl class]]) paint(v);
+    }
+}
+
+@interface TableVC : UITableViewController
+@end
+@implementation TableVC
+- (void)viewWillAppear:(BOOL)animated {
+    [super viewWillAppear:animated];
+    if (![Skin dark]) return;
+    self.tableView.backgroundView = nil;
+    self.tableView.backgroundColor = [Skin ground];
+    self.tableView.separatorColor = [UIColor colorWithWhite:0.26f alpha:1];
+    self.tableView.indicatorStyle = UIScrollViewIndicatorStyleWhite;
+}
+- (void)tableView:(UITableView *)t willDisplayCell:(UITableViewCell *)cell forRowAtIndexPath:(NSIndexPath *)p {
+    if (![Skin dark]) return;
+    cell.backgroundColor = [Skin card];
+    paint(cell.contentView);
+}
+- (void)tableView:(UITableView *)t willDisplayHeaderView:(UIView *)view forSection:(NSInteger)s {
+    if (![Skin dark] || ![view isKindOfClass:[UITableViewHeaderFooterView class]]) return;
+    UITableViewHeaderFooterView *header = (UITableViewHeaderFooterView *)view;
+    header.textLabel.textColor = [Skin faded];
+    header.textLabel.shadowColor = nil;
+    if (t.style == UITableViewStylePlain) header.contentView.backgroundColor = [Skin ground];
+}
+- (void)tableView:(UITableView *)t willDisplayFooterView:(UIView *)view forSection:(NSInteger)s {
+    [self tableView:t willDisplayHeaderView:view forSection:s];
+}
+@end
+
+static UITabBarController *makeTabs(void);
+
 @interface SetupVC : UIViewController <UITextFieldDelegate>
 @property (nonatomic, strong) UITextField *field;
 @property (nonatomic, copy) void (^done)(void);
@@ -282,7 +416,7 @@ static NSAttributedString *fancy(NSString *text, UIFont *font, UIColor *color) {
 static void show(UILabel *label, NSString *text) {
     NSTextAlignment align = label.textAlignment;
     NSLineBreakMode cut = label.lineBreakMode;
-    NSAttributedString *a = fancy(text, label.font, label.textColor ?: [UIColor blackColor]);
+    NSAttributedString *a = fancy(text, label.font, readable(label.textColor ?: [UIColor blackColor]));
     if (a) label.attributedText = a; else label.text = text;
     label.textAlignment = align;
     label.lineBreakMode = cut;
@@ -366,7 +500,7 @@ static UIView *profileHeader(CGFloat width, NSString *name, NSString *detail, NS
         UILabel *l = [[UILabel alloc] initWithFrame:CGRectMake(10, 98 + i * 26, width - 20, i ? 20 : 26)];
         l.textAlignment = NSTextAlignmentCenter;
         l.font = i ? [UIFont systemFontOfSize:13] : [UIFont boldSystemFontOfSize:20];
-        l.textColor = i ? [UIColor grayColor] : [UIColor blackColor];
+        l.textColor = i ? [Skin faded] : [Skin ink];
         l.backgroundColor = [UIColor clearColor];
         l.autoresizingMask = UIViewAutoresizingFlexibleWidth;
         show(l, lines[i]); /* after font and colour are set */
@@ -376,7 +510,7 @@ static UIView *profileHeader(CGFloat width, NSString *name, NSString *detail, NS
 }
 
 /* Public profile of a person and the characters they made */
-@interface UserVC : UITableViewController
+@interface UserVC : TableVC
 @property (nonatomic, copy) NSString *username;
 @property (nonatomic, strong) NSDictionary *info;
 @end
@@ -443,15 +577,16 @@ static void showUser(UIViewController *from, NSString *username) {
 static void showLorebook(UIViewController *from, NSString *lorebook, NSString *chat, NSDictionary *info);
 
 /* A character: what it says about itself, its creator, and a Chat button */
-@interface CharacterVC : UITableViewController <UIAlertViewDelegate>
-@property (nonatomic, copy) NSString *savedFolder, *savedText;
-@property (nonatomic, strong) UIImage *savedPicture;
-@property (nonatomic, strong) UIDocumentInteractionController *opener;
-@property (nonatomic) BOOL saving;
+@interface CharacterVC : TableVC
+@property (nonatomic) BOOL saving, mine;
 @property (nonatomic, copy) NSString *characterID, *name, *avatar;
 @property (nonatomic, strong) NSDictionary *info;
 @property (nonatomic, strong) NSArray *texts; /* @[@[title, text]] */
 @end
+@interface CharacterVC (Editing)
+- (void)openEditor:(NSDictionary *)character;
+@end
+
 
 @implementation CharacterVC
 - (void)viewDidLoad {
@@ -459,6 +594,10 @@ static void showLorebook(UIViewController *from, NSString *lorebook, NSString *c
     self.title = @"Character";
     [self fill];
     NSString *cid = self.characterID;
+    BG(^{
+        BOOL mine = isMine(cid, [CAI token]);
+        UI(^{ self.mine = mine; [self.tableView reloadData]; });
+    });
     BG(^{
         NSString *error = nil;
         NSDictionary *j = typed([CAI json:@"https://neo.character.ai/character/v1/get_character_info"
@@ -490,6 +629,27 @@ static void showLorebook(UIViewController *from, NSString *lorebook, NSString *c
     [self.tableView reloadData];
 }
 
+- (void)edit {
+    if (self.saving) return;
+    self.saving = YES;
+    [UIApplication sharedApplication].networkActivityIndicatorVisible = YES;
+    NSString *cid = self.characterID ?: @"";
+    BG(^{
+        NSString *error = nil;
+        NSDictionary *full = fullCharacter(cid, YES, [CAI token], &error);
+        UI(^{
+            self.saving = NO;
+            [UIApplication sharedApplication].networkActivityIndicatorVisible = NO;
+            /* without the definition, saving would erase it */
+            if (![full[@"definition"] isKindOfClass:[NSString class]]) {
+                alert(error ?: @"Character.AI did not send the full character, so it cannot be edited safely.");
+                return;
+            }
+            [self openEditor:full];
+        });
+    });
+}
+
 /* Writes the picture and a text file with everything the server shows of this character */
 - (void)save {
     if (self.saving) return;
@@ -504,9 +664,7 @@ static void showLorebook(UIViewController *from, NSString *lorebook, NSString *c
         /* the definition is not always in the first answer */
         if (c.count && !str(c[@"definition"]).length) {
             NSString *ignored = nil;
-            NSDictionary *more = typed([CAI json:@"https://plus.character.ai/chat/character/info/"
-                body:@{@"external_id": cid} token:token error:&ignored], [NSDictionary class]);
-            NSString *definition = str(typed(more[@"character"], [NSDictionary class])[@"definition"]);
+            NSString *definition = str(fullCharacter(cid, isMine(cid, token), token, &ignored)[@"definition"]);
             if (definition.length) c[@"definition"] = definition;
         }
         NSString *folder = nil, *file = nil;
@@ -514,20 +672,8 @@ static void showLorebook(UIViewController *from, NSString *lorebook, NSString *c
         if (c.count) {
             NSString *title = str(c[@"participant__name"]).length ? str(c[@"participant__name"])
                 : str(c[@"name"]).length ? str(c[@"name"]) : name ?: @"character";
-            NSString *safe = [[title componentsSeparatedByCharactersInSet:
-                [NSCharacterSet characterSetWithCharactersInString:@"/\\:?*\"<>|.\n"]]
-                componentsJoinedByString:@" "];
-            safe = trim(safe);
-            if (safe.length > 40) safe = [safe substringToIndex:
-                [safe rangeOfComposedCharacterSequenceAtIndex:40].location];
-            if (!safe.length) safe = @"character";
-            /* two characters can share a name */
-            NSString *unique = [safe stringByAppendingFormat:@" %@",
-                [cid substringToIndex:MIN((NSUInteger)6, cid.length)]];
-            folder = [[[NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES)
-                firstObject] stringByAppendingPathComponent:@"OldChat"] stringByAppendingPathComponent:unique];
-            [[NSFileManager defaultManager] createDirectoryAtPath:folder
-                withIntermediateDirectories:YES attributes:nil error:NULL];
+            NSString *safe = safeName(title);
+            folder = exportFolder(title, cid);
 
             NSMutableString *text = [NSMutableString stringWithFormat:@"Name: %@\n", title];
             if (str(c[@"user__username"]).length) [text appendFormat:@"Creator: @%@\n", str(c[@"user__username"])];
@@ -549,43 +695,19 @@ static void showLorebook(UIViewController *from, NSString *lorebook, NSString *c
             self.saving = NO;
             [UIApplication sharedApplication].networkActivityIndicatorVisible = NO;
             if (!file) { alert(error ?: @"Could not save this character."); return; }
-            self.savedFolder = folder;
-            self.savedText = file;
-            self.savedPicture = picture;
-            UIAlertView *a = [[UIAlertView alloc] initWithTitle:@"Saved"
-                message:[NSString stringWithFormat:@"%@%@", picture ? @"" : @"The picture could not be downloaded. ",
-                    folder] delegate:self cancelButtonTitle:@"OK" otherButtonTitles:@"Open in Filza",
-                @"Send text to\u2026", nil];
-            if (picture) [a addButtonWithTitle:@"Picture to Photos"];
-            [a show];
+            [Exported show:folder file:file picture:picture view:self.view
+                      note:picture ? @"" : @"The picture could not be downloaded. "];
         });
     });
 }
 
-- (void)alertView:(UIAlertView *)a clickedButtonAtIndex:(NSInteger)index {
-    NSString *choice = [a buttonTitleAtIndex:index];
-    if ([choice isEqual:@"Open in Filza"]) {
-        NSURL *url = [NSURL URLWithString:[@"filza://view" stringByAppendingString:
-            [self.savedFolder stringByAddingPercentEscapesUsingEncoding:NSUTF8StringEncoding]]];
-        if (![[UIApplication sharedApplication] openURL:url]) alert(@"Filza did not open.");
-    } else if ([choice hasPrefix:@"Send text"]) {
-        self.opener = [UIDocumentInteractionController interactionControllerWithURL:
-            [NSURL fileURLWithPath:self.savedText]];
-        if (![self.opener presentOpenInMenuFromRect:self.view.bounds inView:self.view animated:YES])
-            alert(@"No app can take this file.");
-    } else if ([choice isEqual:@"Picture to Photos"]) {
-        UIImageWriteToSavedPhotosAlbum(self.savedPicture, self,
-            @selector(image:didFinishSavingWithError:contextInfo:), NULL);
-    }
-}
-- (void)image:(UIImage *)image didFinishSavingWithError:(NSError *)error contextInfo:(void *)info {
-    alert(error ? error.localizedDescription : @"Picture added to your photos.");
-}
-
 /* sections: Chat, lorebook if any and Save; the texts; then the creator */
 - (NSArray *)buttons {
-    return str(self.info[@"lorebook_id"]).length ? @[@"Chat", @"Lorebook", @"Save character"]
-                                                 : @[@"Chat", @"Save character"];
+    NSMutableArray *list = [NSMutableArray arrayWithObject:@"Chat"];
+    if (str(self.info[@"lorebook_id"]).length) [list addObject:@"Lorebook"];
+    [list addObject:@"Save character"];
+    if (self.mine) [list addObject:@"Edit character"];
+    return list;
 }
 - (NSInteger)numberOfSectionsInTableView:(UITableView *)t { return self.texts.count + 2; }
 - (NSInteger)tableView:(UITableView *)t numberOfRowsInSection:(NSInteger)s {
@@ -612,6 +734,7 @@ static void showLorebook(UIViewController *from, NSString *lorebook, NSString *c
     NSString *button = p.section ? nil : [self buttons][p.row];
     if ([button isEqual:@"Lorebook"]) showLorebook(self, str(self.info[@"lorebook_id"]), nil, nil);
     else if ([button isEqual:@"Save character"]) [self save];
+    else if ([button isEqual:@"Edit character"]) [self edit];
     else if (p.section == 0) startChat(self, self.characterID, self.name, self.avatar);
     else if (p.section > (NSInteger)self.texts.count) showUser(self, str(self.info[@"user__username"]));
 }
@@ -649,7 +772,7 @@ static NSString *personaName(NSDictionary *p) {
 }
 
 /* Create or edit one persona */
-@interface PersonaVC : UITableViewController <UITextFieldDelegate, UIActionSheetDelegate>
+@interface PersonaVC : TableVC <UITextFieldDelegate, UIActionSheetDelegate>
 @property (nonatomic, copy) NSString *personaID; /* nil = new */
 @property (nonatomic, strong) NSDictionary *persona;
 @property (nonatomic, strong) UITextField *name;
@@ -774,7 +897,7 @@ static NSString *personaName(NSDictionary *p) {
 @end
 
 /* All your personas. With characterID: pick the one used with that character. */
-@interface PersonasVC : UITableViewController
+@interface PersonasVC : TableVC
 @property (nonatomic, copy) NSString *characterID, *current;
 @property (nonatomic, strong) NSArray *personas;
 @end
@@ -871,7 +994,7 @@ static void setChatLorebook(NSString *chat, NSString *lorebook) {
 static void showLorebooks(UIViewController *from, NSString *chat);
 
 /* One lorebook and its entries */
-@interface LorebookVC : UITableViewController
+@interface LorebookVC : TableVC
 @property (nonatomic, copy) NSString *lorebookID, *chatID;
 @property (nonatomic, strong) NSDictionary *book;
 @end
@@ -942,7 +1065,7 @@ static void showLorebook(UIViewController *from, NSString *lorebook, NSString *c
 }
 
 /* Your lorebooks and a search of the public ones */
-@interface LorebooksVC : UITableViewController <UISearchBarDelegate>
+@interface LorebooksVC : TableVC <UISearchBarDelegate>
 @property (nonatomic, copy) NSString *chatID;
 @property (nonatomic, strong) NSArray *mine, *found;
 @property (nonatomic) NSInteger search;
@@ -1024,7 +1147,7 @@ static void showLorebooks(UIViewController *from, NSString *chat) {
 /* ---------- Chat options ---------- */
 
 /* Every past conversation with one character */
-@interface HistoryVC : UITableViewController
+@interface HistoryVC : TableVC
 @property (nonatomic, copy) NSString *characterID, *name, *avatar;
 @property (nonatomic, strong) NSArray *chats;
 @end
@@ -1065,7 +1188,7 @@ static void showLorebooks(UIViewController *from, NSString *chat) {
 @end
 
 /* Which model answers in this chat */
-@interface ModelVC : UITableViewController
+@interface ModelVC : TableVC
 @property (nonatomic, copy) NSString *chatID, *current;
 @property (nonatomic, strong) NSArray *models;
 @end
@@ -1134,13 +1257,16 @@ static void showLorebooks(UIViewController *from, NSString *chat) {
     [super viewDidLoad];
     flatLayout(self);
     self.title = @"Edit message";
-    self.view.backgroundColor = [UIColor whiteColor];
+    self.view.backgroundColor = [Skin ground];
     CGRect b = self.view.bounds;
     /* the top half stays above the keyboard */
     self.box = [[UITextView alloc] initWithFrame:CGRectMake(0, 0, b.size.width, b.size.height - 216)];
     self.box.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
     self.box.font = [UIFont systemFontOfSize:15];
     self.box.text = self.text;
+    self.box.backgroundColor = [Skin ground];
+    self.box.textColor = [Skin ink];
+    if ([Skin dark]) self.box.keyboardAppearance = UIKeyboardAppearanceAlert;
     [self.view addSubview:self.box];
     self.navigationItem.rightBarButtonItem = [[UIBarButtonItem alloc] initWithTitle:@"Save"
         style:UIBarButtonItemStyleDone target:self action:@selector(done)];
@@ -1179,7 +1305,7 @@ static void showLorebooks(UIViewController *from, NSString *chat) {
 - (void)viewDidLoad {
     [super viewDidLoad];
     flatLayout(self);
-    self.view.backgroundColor = [UIColor whiteColor];
+    self.view.backgroundColor = [Skin ground];
     CGSize s = self.view.bounds.size;
     self.messages = [NSMutableArray array];
     self.table = [[UITableView alloc] initWithFrame:CGRectMake(0, 0, s.width, s.height - 44)];
@@ -1204,6 +1330,9 @@ static void showLorebooks(UIViewController *from, NSString *chat) {
     self.field.layer.borderWidth = 1;
     self.field.layer.borderColor = [UIColor colorWithWhite:0.55 alpha:1].CGColor;
     self.field.delegate = self;
+    self.field.backgroundColor = [Skin card];
+    self.field.textColor = [Skin ink];
+    if ([Skin dark]) self.field.keyboardAppearance = UIKeyboardAppearanceAlert;
     self.hint = [[UILabel alloc] initWithFrame:CGRectMake(15, 5, 150, 34)];
     self.hint.text = @"Message";
     self.hint.font = self.field.font;
@@ -1361,7 +1490,7 @@ static NSMutableArray *page(NSString *chat, NSString *token, NSString **next, NS
         self.top = [[UILabel alloc] initWithFrame:CGRectMake(0, 0, self.view.bounds.size.width, 30)];
         self.top.textAlignment = NSTextAlignmentCenter;
         self.top.font = [UIFont systemFontOfSize:12];
-        self.top.textColor = [UIColor darkGrayColor];
+        self.top.textColor = [Skin dark] ? [Skin faded] : [UIColor darkGrayColor];
         self.top.backgroundColor = [UIColor clearColor];
     }
     self.top.text = self.fetching ? @"Loading older messages\u2026" : @"Scroll up for older messages";
@@ -1481,7 +1610,7 @@ static NSMutableArray *page(NSString *chat, NSString *token, NSString **next, NS
 /* Parsing and measuring are slow on a 4s: done once per message */
 - (NSAttributedString *)text:(NSInteger)row {
     NSMutableDictionary *m = self.messages[row];
-    if (!m[@"rich"]) m[@"rich"] = rich(str(m[@"text"]), 15, [UIColor blackColor]);
+    if (!m[@"rich"]) m[@"rich"] = rich(str(m[@"text"]), 15, [Skin ink]);
     return m[@"rich"];
 }
 - (CGSize)textSize:(NSInteger)row width:(CGFloat)width {
@@ -1704,11 +1833,51 @@ static NSMutableArray *page(NSString *chat, NSString *token, NSString **next, NS
     }
 }
 
+/* The whole conversation, oldest first, in a text file */
+- (void)saveText {
+    NSString *chat = self.chatID, *who = self.title ?: @"Character";
+    [self busy:YES];
+    self.hint.text = @"Saving the chat\u2026";
+    BG(^{
+        NSString *error = nil, *next = nil, *token = nil;
+        NSMutableArray *all = [NSMutableArray array];
+        BOOL whole = NO;
+        for (int pages = 0; pages < 500; pages++) {
+            @autoreleasepool {
+                NSMutableArray *list = page(chat, token, &next, &error);
+                if (!list) break;
+                [list addObjectsFromArray:all];
+                all = list;
+                if (!next.length || [next isEqual:token]) { whole = YES; break; }
+                token = next;
+            }
+        }
+        NSString *folder = nil, *file = nil;
+        if (all.count) {
+            NSMutableString *text = [NSMutableString stringWithFormat:@"Chat with %@\n%@\n", who,
+                whole ? @"" : @"(incomplete: older messages could not be loaded)"];
+            for (NSDictionary *m in all)
+                [text appendFormat:@"\n%@:\n%@\n", [m[@"me"] boolValue] ? @"You" : who, str(m[@"text"])];
+            folder = exportFolder(who, self.characterID);
+            file = [folder stringByAppendingPathComponent:[NSString stringWithFormat:@"chat %@.txt",
+                [chat substringToIndex:MIN((NSUInteger)8, chat.length)]]];
+            if (![text writeToFile:file atomically:YES encoding:NSUTF8StringEncoding error:NULL]) file = nil;
+        }
+        UI(^{
+            [self busy:NO];
+            self.hint.text = @"Message";
+            if (!file) { alert(error ?: @"Could not save this chat."); return; }
+            [Exported show:folder file:file picture:nil view:self.view
+                      note:whole ? @"" : @"Some older messages are missing. "];
+        });
+    });
+}
+
 - (void)menu {
     [self.field resignFirstResponder];
     UIActionSheet *sheet = [[UIActionSheet alloc] initWithTitle:nil delegate:self cancelButtonTitle:nil
         destructiveButtonTitle:nil otherButtonTitles:@"New chat", @"Chat history", @"Rename chat",
-        @"Chat model", @"Persona", nil];
+        @"Chat model", @"Persona", @"Save as text file", nil];
     if (self.lorebook.length) [sheet addButtonWithTitle:@"Lorebook"];
     [sheet addButtonWithTitle:@"Character profile"];
     sheet.cancelButtonIndex = [sheet addButtonWithTitle:@"Cancel"];
@@ -1748,6 +1917,9 @@ static NSMutableArray *page(NSString *chat, NSString *token, NSString **next, NS
         [self.navigationController pushViewController:vc animated:YES];
     } else if ([choice isEqual:@"Lorebook"]) {
         showLorebook(self, self.lorebook, self.chatID, nil);
+    } else if ([choice isEqual:@"Save as text file"]) {
+        if (!self.button.enabled) { alert(@"Wait for the answer to finish."); return; }
+        [self saveText];
     } else if ([choice isEqual:@"Character profile"]) {
         showCharacter(self, self.characterID, self.title, self.avatar, nil);
     }
@@ -1779,9 +1951,10 @@ static BOOL isChatVC(UIViewController *vc) { return [vc isKindOfClass:[ChatVC cl
 
 /* ---------- Lists ---------- */
 
-@interface ChatsVC : UITableViewController <UIAlertViewDelegate>
+@interface ChatsVC : TableVC <UIAlertViewDelegate, UISearchBarDelegate>
 @property (nonatomic, strong) NSArray *chats;
 @property (nonatomic, copy) NSString *removing; /* character id */
+@property (nonatomic, copy) NSString *query;
 @end
 
 @implementation ChatsVC
@@ -1795,6 +1968,13 @@ static NSString *chatsFile(void) {
     self.tableView.rowHeight = 60;
     self.refreshControl = [[UIRefreshControl alloc] init];
     [self.refreshControl addTarget:self action:@selector(load) forControlEvents:UIControlEventValueChanged];
+    UISearchBar *search = [[UISearchBar alloc] initWithFrame:CGRectMake(0, 0, self.view.bounds.size.width, 44)];
+    search.placeholder = @"Search your chats";
+    search.tintColor = [UIColor colorWithRed:0.55 green:0.62 blue:0.71 alpha:1];
+    search.backgroundImage = [Skin barImage];
+    if ([Skin dark]) search.keyboardAppearance = UIKeyboardAppearanceAlert;
+    search.delegate = self;
+    self.tableView.tableHeaderView = search;
     /* show the last list at once, then refresh it */
     NSData *data = [NSData dataWithContentsOfFile:chatsFile()];
     NSDictionary *saved = data ? typed([NSJSONSerialization JSONObjectWithData:data options:0 error:NULL],
@@ -1829,15 +2009,42 @@ static NSString *chatsFile(void) {
     });
 }
 
-- (NSInteger)tableView:(UITableView *)t numberOfRowsInSection:(NSInteger)s { return self.chats.count; }
+/* the chats matching the search: by name or last message */
+- (NSArray *)visible {
+    if (!self.query.length) return self.chats;
+    NSMutableArray *found = [NSMutableArray array];
+    for (NSDictionary *chat in self.chats) {
+        NSDictionary *last = [typed(chat[@"preview_turns"], [NSArray class]) firstObject];
+        NSString *all = [NSString stringWithFormat:@"%@\n%@", str(chat[@"character_name"]),
+                         str(candidate(last)[@"raw_content"])];
+        if ([all rangeOfString:self.query options:NSCaseInsensitiveSearch | NSDiacriticInsensitiveSearch].location
+            != NSNotFound) [found addObject:chat];
+    }
+    return found;
+}
+- (void)searchBar:(UISearchBar *)bar textDidChange:(NSString *)text {
+    self.query = trim(text);
+    [self.tableView reloadData];
+}
+- (void)searchBarTextDidBeginEditing:(UISearchBar *)bar { [bar setShowsCancelButton:YES animated:YES]; }
+- (void)searchBarSearchButtonClicked:(UISearchBar *)bar { [bar resignFirstResponder]; }
+- (void)searchBarCancelButtonClicked:(UISearchBar *)bar {
+    bar.text = @"";
+    self.query = nil;
+    [bar setShowsCancelButton:NO animated:YES];
+    [bar resignFirstResponder];
+    [self.tableView reloadData];
+}
+
+- (NSInteger)tableView:(UITableView *)t numberOfRowsInSection:(NSInteger)s { return [self visible].count; }
 - (UITableViewCell *)tableView:(UITableView *)t cellForRowAtIndexPath:(NSIndexPath *)p {
-    NSDictionary *chat = self.chats[p.row];
+    NSDictionary *chat = [self visible][p.row];
     NSDictionary *last = [typed(chat[@"preview_turns"], [NSArray class]) firstObject];
     return personCell(t, str(chat[@"character_name"]), plain(str(candidate(last)[@"raw_content"])),
                       str(chat[@"character_avatar_uri"]));
 }
 - (void)tableView:(UITableView *)t didSelectRowAtIndexPath:(NSIndexPath *)p {
-    NSDictionary *chat = self.chats[p.row];
+    NSDictionary *chat = [self visible][p.row];
     [t deselectRowAtIndexPath:p animated:YES];
     openChat(self, str(chat[@"chat_id"]), str(chat[@"character_id"]), str(chat[@"character_name"]),
              str(chat[@"character_avatar_uri"]));
@@ -1851,7 +2058,7 @@ static NSString *chatsFile(void) {
 - (void)tableView:(UITableView *)t commitEditingStyle:(UITableViewCellEditingStyle)style
         forRowAtIndexPath:(NSIndexPath *)p {
     if (style != UITableViewCellEditingStyleDelete) return;
-    NSDictionary *chat = self.chats[p.row];
+    NSDictionary *chat = [self visible][p.row];
     self.removing = str(chat[@"character_id"]);
     [[[UIAlertView alloc] initWithTitle:str(chat[@"character_name"])
         message:@"Remove this character from your recent chats?" delegate:self
@@ -1884,7 +2091,7 @@ static NSString *chatsFile(void) {
 
 /* ---------- Discover and search ---------- */
 
-@interface DiscoverVC : UITableViewController <UISearchBarDelegate, UIAlertViewDelegate>
+@interface DiscoverVC : TableVC <UISearchBarDelegate, UIAlertViewDelegate>
 @property (nonatomic, strong) NSArray *sections; /* @[@[title, characters]] */
 @property (nonatomic, strong) NSArray *home;
 @property (nonatomic, strong) UISearchBar *searchBar;
@@ -1968,6 +2175,7 @@ static NSString *chatsFile(void) {
 }
 
 - (void)tableView:(UITableView *)t willDisplayCell:(UITableViewCell *)cell forRowAtIndexPath:(NSIndexPath *)p {
+    [super tableView:t willDisplayCell:cell forRowAtIndexPath:p];
     if (self.forYou && p.row + 3 == (NSInteger)[self.sections[p.section][1] count]) [self feed:YES];
 }
 
@@ -2087,13 +2295,14 @@ static NSData *avatarJPEG(UIImage *image) {
     return UIImageJPEGRepresentation(square, 0.85);
 }
 
-@interface CreateVC : UITableViewController <UITextFieldDelegate, UINavigationControllerDelegate,
+@interface CreateVC : TableVC <UITextFieldDelegate, UINavigationControllerDelegate,
     UIImagePickerControllerDelegate>
 @property (nonatomic, strong) UITextField *name, *tagline;
 @property (nonatomic, strong) UITextView *greeting, *about, *definition;
 @property (nonatomic, strong) UISegmentedControl *visibility;
 @property (nonatomic, strong) UIImage *picture;
 @property (nonatomic, copy) NSString *uploaded; /* path of the picture once sent */
+@property (nonatomic, strong) NSDictionary *original; /* set when editing */
 @end
 
 @implementation CreateVC
@@ -2124,6 +2333,17 @@ static NSData *avatarJPEG(UIImage *image) {
     self.visibility.selectedSegmentIndex = 0;
     self.navigationItem.rightBarButtonItem = [[UIBarButtonItem alloc] initWithTitle:@"Create"
         style:UIBarButtonItemStyleDone target:self action:@selector(create)];
+    NSDictionary *c = self.original;
+    if (!c) return;
+    self.title = @"Edit character";
+    self.navigationItem.rightBarButtonItem.title = @"Save";
+    self.name.text = str(c[@"name"]).length ? str(c[@"name"]) : str(c[@"participant__name"]);
+    self.tagline.text = str(c[@"title"]);
+    self.greeting.text = str(c[@"greeting"]);
+    self.about.text = str(c[@"description"]);
+    self.definition.text = str(c[@"definition"]);
+    NSUInteger v = [@[@"PRIVATE", @"UNLISTED", @"PUBLIC"] indexOfObject:str(c[@"visibility"])];
+    if (v != NSNotFound) self.visibility.selectedSegmentIndex = (NSInteger)v;
 }
 - (BOOL)textFieldShouldReturn:(UITextField *)f { [f resignFirstResponder]; return NO; }
 - (void)scrollViewWillBeginDragging:(UIScrollView *)v { [self.view endEditing:YES]; }
@@ -2166,12 +2386,27 @@ static NSData *avatarJPEG(UIImage *image) {
     NSString *visibility = @[@"PRIVATE", @"UNLISTED", @"PUBLIC"][self.visibility.selectedSegmentIndex];
     NSData *jpeg = self.picture && !self.uploaded ? avatarJPEG(self.picture) : nil;
     NSString *done = self.uploaded;
+    NSDictionary *original = self.original;
     [self busy:YES];
     BG(^{
         NSString *error = nil, *token = [CAI token];
         NSString *avatar = jpeg ? [CAI uploadAvatar:jpeg token:token error:&error] : done;
         NSDictionary *character = nil;
-        if (!jpeg || avatar) {
+        if ((!jpeg || avatar) && original) {
+            /* everything the server sent goes back, so nothing gets erased */
+            NSMutableDictionary *body = [NSMutableDictionary dictionary];
+            [original enumerateKeysAndObjectsUsingBlock:^(id key, id value, BOOL *stop) {
+                if (value != [NSNull null]) body[key] = value;
+            }];
+            [body addEntriesFromDictionary:@{@"name": name, @"title": tagline, @"greeting": greeting,
+                @"description": about, @"definition": definition, @"visibility": visibility,
+                @"avatar_rel_path": avatar ?: str(original[@"avatar_file_name"])}];
+            NSDictionary *j = typed([CAI json:@"https://neo.character.ai/character/v1/update_character"
+                                         body:body token:token error:&error], [NSDictionary class]);
+            character = typed(j[@"character"], [NSDictionary class]);
+            if (j && !character)
+                error = str(j[@"error"]).length ? str(j[@"error"]) : @"Character.AI did not save the changes.";
+        } else if (!jpeg || avatar) {
             NSDictionary *body = @{@"avatar_rel_path": avatar ?: @"", @"base_img_prompt": @"", @"categories": @[],
                 @"copyable": @NO, @"default_voice_id": @"", @"definition": definition, @"description": about,
                 @"greeting": greeting, @"identifier": [@"id:" stringByAppendingString:[CAI uuid]],
@@ -2194,11 +2429,12 @@ static NSData *avatarJPEG(UIImage *image) {
             /* show the new character in place of the form */
             NSMutableArray *stack = [self.navigationController.viewControllers mutableCopy];
             [stack removeLastObject];
+            if (original && [[stack lastObject] isKindOfClass:[CharacterVC class]]) [stack removeLastObject];
             CharacterVC *vc = [[CharacterVC alloc] initWithStyle:UITableViewStyleGrouped];
             vc.characterID = str(character[@"external_id"]);
             vc.info = character;
             vc.name = name;
-            vc.avatar = avatar;
+            vc.avatar = avatar ?: str(character[@"avatar_file_name"]);
             [stack addObject:vc];
             [self.navigationController setViewControllers:stack animated:YES];
         });
@@ -2225,7 +2461,12 @@ static NSData *avatarJPEG(UIImage *image) {
             cell.imageView.image = UIGraphicsGetImageFromCurrentImageContext();
             UIGraphicsEndImageContext();
         }
-        cell.textLabel.text = self.picture ? @"Change photo" : @"Choose a photo";
+        NSString *current = str(self.original[@"avatar_file_name"]);
+        if (!self.picture && current.length) {
+            __weak UITableViewCell *weak = cell;
+            [Skin bigAvatar:current done:^(UIImage *image) { weak.imageView.image = image; [weak setNeedsLayout]; }];
+        }
+        cell.textLabel.text = self.picture || current.length ? @"Change photo" : @"Choose a photo";
         cell.textLabel.font = [UIFont boldSystemFontOfSize:16];
         return cell;
     }
@@ -2246,7 +2487,7 @@ static NSData *avatarJPEG(UIImage *image) {
 @end
 
 /* The characters you made, private ones included */
-@interface MyCharactersVC : UITableViewController
+@interface MyCharactersVC : TableVC
 @property (nonatomic, strong) NSArray *characters;
 @end
 
@@ -2286,8 +2527,16 @@ static NSData *avatarJPEG(UIImage *image) {
 static NSString *version(void) {
     return [[NSBundle mainBundle] objectForInfoDictionaryKey:@"CFBundleShortVersionString"];
 }
+@implementation CharacterVC (Editing)
+- (void)openEditor:(NSDictionary *)character {
+    CreateVC *vc = [[CreateVC alloc] initWithStyle:UITableViewStyleGrouped];
+    vc.original = character;
+    [self.navigationController pushViewController:vc animated:YES];
+}
+@end
+
 /* ---------- ??? ---------- */
-@interface RecapVC : UITableViewController <UIActionSheetDelegate>
+@interface RecapVC : TableVC <UIActionSheetDelegate>
 @property (nonatomic, strong) NSArray *sections; /* @[title, @[@[label, value, avatar?]]] */
 @end
 
@@ -2405,7 +2654,7 @@ static NSString *sha256(NSData *data) {
     return hex;
 }
 
-@interface MeVC : UITableViewController <UITextFieldDelegate, UIAlertViewDelegate>
+@interface MeVC : TableVC <UITextFieldDelegate, UIAlertViewDelegate>
 @property (nonatomic) int taps;
 @property (nonatomic) NSTimeInterval lastTap;
 @property (nonatomic, strong) NSDictionary *update; /* release asset */
@@ -2578,7 +2827,7 @@ static NSString *sha256(NSData *data) {
 
 - (NSInteger)numberOfSectionsInTableView:(UITableView *)t { return 4; }
 - (NSInteger)tableView:(UITableView *)t numberOfRowsInSection:(NSInteger)s {
-    return s == 0 ? 2 : (s == 1 ? 1 : (s == 2 ? 5 : 3));
+    return s == 0 ? 2 : (s == 1 ? 1 : (s == 2 ? 5 : 4));
 }
 - (NSString *)tableView:(UITableView *)t titleForHeaderInSection:(NSInteger)s {
     return s == 1 ? @"Bio" : nil;
@@ -2592,7 +2841,9 @@ static NSString *sha256(NSData *data) {
         return buttonCell(t, @[@"Create a character", @"My characters", @"Personas", @"Lorebooks",
                                @"View public profile"][p.row]);
     if (p.section == 3) return buttonCell(t, p.row == 0 ? @"Check for updates"
-                                        : p.row == 1 ? @"Change token" : [self cacheLabel]);
+                                        : p.row == 1 ? @"Change token"
+                                        : p.row == 2 ? [self cacheLabel]
+                                        : [Skin dark] ? @"Dark theme: On" : @"Dark theme: Off");
     UITableViewCell *cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:nil];
     cell.selectionStyle = UITableViewCellSelectionStyleNone;
     if (p.section == 1) {
@@ -2620,6 +2871,13 @@ static NSString *sha256(NSData *data) {
         [self checkUpdate];
     } else if (p.row == 2) {
         [self clearCache];
+    } else if (p.row == 3) {
+        /* rebuilding the screens applies the new colours everywhere */
+        [Skin setDark:![Skin dark]];
+        [Skin apply];
+        UITabBarController *tabs = makeTabs();
+        tabs.selectedIndex = 3;
+        [[[UIApplication sharedApplication] delegate] window].rootViewController = tabs;
     } else {
         __weak MeVC *me = self;
         askToken(self, ^{ [me load]; });
@@ -2837,6 +3095,19 @@ static UINavigationController *tab(UIViewController *vc, NSString *title, int ki
     return nav;
 }
 
+static UITabBarController *makeTabs(void) {
+    UITabBarController *tabs = [[UITabBarController alloc] init];
+    DiscoverVC *forYou = [[DiscoverVC alloc] init];
+    forYou.forYou = YES;
+    tabs.viewControllers = @[tab([[ChatsVC alloc] init], @"Chats", 0),
+                             tab(forYou, @"For You", 2),
+                             tab([[DiscoverVC alloc] init], @"Discover", 1),
+                             tab([[MeVC alloc] initWithStyle:UITableViewStyleGrouped], @"Me", 3)];
+    if ([tabs.tabBar respondsToSelector:@selector(setTranslucent:)]) /* missing on iOS 6 */
+        [tabs.tabBar setValue:@NO forKey:@"translucent"];
+    return tabs;
+}
+
 @interface AppDelegate : UIResponder <UIApplicationDelegate>
 @property (nonatomic, strong) UIWindow *window;
 @end
@@ -2852,15 +3123,7 @@ static UINavigationController *tab(UIViewController *vc, NSString *title, int ki
     [CAI token]; /* moves an old plain token right away */
     self.window = [[UIWindow alloc] initWithFrame:[UIScreen mainScreen].bounds];
     [Skin apply];
-    UITabBarController *tabs = [[UITabBarController alloc] init];
-    DiscoverVC *forYou = [[DiscoverVC alloc] init];
-    forYou.forYou = YES;
-    tabs.viewControllers = @[tab([[ChatsVC alloc] init], @"Chats", 0),
-                             tab(forYou, @"For You", 2),
-                             tab([[DiscoverVC alloc] init], @"Discover", 1),
-                             tab([[MeVC alloc] initWithStyle:UITableViewStyleGrouped], @"Me", 3)];
-    if ([tabs.tabBar respondsToSelector:@selector(setTranslucent:)]) /* missing on iOS 6 */
-        [tabs.tabBar setValue:@NO forKey:@"translucent"];
+    UITabBarController *tabs = makeTabs();
     self.window.rootViewController = tabs;
     [self.window makeKeyAndVisible];
     return YES;

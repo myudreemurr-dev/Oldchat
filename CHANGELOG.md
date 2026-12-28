@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.26
+- Dark theme (Me tab)
+- Search in recent chats
+- Save a conversation as a text file
+- Edit your own characters (experimental)
+
 ## 0.25
 - Faster sending: the chat connection is opened ahead and reused
 - Discover loads its two lists at the same time
