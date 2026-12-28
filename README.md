@@ -56,6 +56,7 @@ A jailbreak is required. Reports are welcome in the
 **App**
 - Update from GitHub releases, with SHA-256 verification
 - Character pictures, kept on the phone after the first download
+- Clear cache button showing the space used (Me tab)
 - Special symbols that old iOS cannot show (bundled Noto fonts)
 - Old-school look
 

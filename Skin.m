@@ -249,6 +249,10 @@ static BOOL hasGlyph(CTFontRef font, const unichar *chars, CFIndex n) {
     NSString *key = big ? [@"big-" stringByAppendingString:file] : file;
     UIImage *known = [cache objectForKey:key];
     if (known) { done(known); return; }
+    static NSMutableDictionary *waiting; /* key -> blocks; main thread only */
+    if (!waiting) waiting = [NSMutableDictionary dictionary];
+    if (waiting[key]) { [waiting[key] addObject:[done copy]]; return; }
+    waiting[key] = [NSMutableArray arrayWithObject:[done copy]];
     NSString *path = [file stringByAddingPercentEscapesUsingEncoding:NSUTF8StringEncoding];
     [queue addOperationWithBlock:^{
         /* kept on the phone after the first download */
@@ -276,7 +280,10 @@ static BOOL hasGlyph(CTFontRef font, const unichar *chars, CFIndex n) {
             }
             if (raw) break;
         }
-        if (!raw) return;
+        if (!raw) {
+            dispatch_async(dispatch_get_main_queue(), ^{ [waiting removeObjectForKey:key]; });
+            return;
+        }
         UIImage *round = draw(CGSizeMake(points, points), ^(CGContextRef c) {
             [[UIBezierPath bezierPathWithRoundedRect:CGRectMake(0, 0, points, points)
                                         cornerRadius:7 * points / 44] addClip];
@@ -285,7 +292,11 @@ static BOOL hasGlyph(CTFontRef font, const unichar *chars, CFIndex n) {
                                        raw.size.width * s, raw.size.height * s)];
         });
         [cache setObject:round forKey:key];
-        dispatch_async(dispatch_get_main_queue(), ^{ done(round); });
+        dispatch_async(dispatch_get_main_queue(), ^{
+            NSArray *blocks = waiting[key];
+            [waiting removeObjectForKey:key];
+            for (void (^block)(UIImage *) in blocks) block(round);
+        });
     }];
 }
 

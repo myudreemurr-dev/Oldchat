@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.24
+- Clear cache button in the Me tab
+- A picture shown several times is downloaded only once
+
 ## 0.23
 - Save a character from its profile: picture and text file
 

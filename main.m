@@ -2418,6 +2418,31 @@ static NSString *sha256(NSData *data) {
 @end
 
 @implementation MeVC
+/* what Clear cache removes: pictures and saved copies, never the token or your exports */
+- (NSArray *)cached {
+    NSString *folder = [NSSearchPathForDirectoriesInDomains(NSCachesDirectory, NSUserDomainMask, YES) firstObject];
+    return @[[folder stringByAppendingPathComponent:@"OldChat-avatars"],
+             [folder stringByAppendingPathComponent:@"OldChat-saved"],
+             [folder stringByAppendingPathComponent:@"OldChat-chats.json"]];
+}
+- (NSString *)cacheLabel {
+    NSFileManager *files = [NSFileManager defaultManager];
+    unsigned long long total = 0;
+    for (NSString *path in [self cached]) {
+        total += [[files attributesOfItemAtPath:path error:NULL][NSFileType] isEqual:NSFileTypeRegular]
+            ? [[files attributesOfItemAtPath:path error:NULL] fileSize] : 0;
+        for (NSString *name in [files subpathsOfDirectoryAtPath:path error:NULL])
+            total += [[files attributesOfItemAtPath:[path stringByAppendingPathComponent:name]
+                                              error:NULL] fileSize];
+    }
+    if (total < 1024 * 1024) return [NSString stringWithFormat:@"Clear cache (%llu KB)", total / 1024];
+    return [NSString stringWithFormat:@"Clear cache (%.1f MB)", total / 1048576.0];
+}
+- (void)clearCache {
+    for (NSString *path in [self cached]) [[NSFileManager defaultManager] removeItemAtPath:path error:NULL];
+    [self.tableView reloadData];
+    alert(@"Cache cleared.");
+}
 - (UITextField *)input {
     UITextField *f = [[UITextField alloc] initWithFrame:CGRectMake(105, 0, self.view.bounds.size.width - 135, 44)];
     f.autoresizingMask = UIViewAutoresizingFlexibleWidth;
@@ -2467,6 +2492,9 @@ static NSString *sha256(NSData *data) {
         [secret addTarget:self action:@selector(cornerTap) forControlEvents:UIControlEventTouchDown];
         self.navigationItem.leftBarButtonItem = [[UIBarButtonItem alloc] initWithCustomView:secret];
     }
+    /* the size changes while browsing */
+    [self.tableView reloadRowsAtIndexPaths:@[[NSIndexPath indexPathForRow:2 inSection:3]]
+                          withRowAnimation:UITableViewRowAnimationNone];
     if (![[CAI token] isEqual:self.loadedToken]) [self load];
 }
 
@@ -2544,7 +2572,7 @@ static NSString *sha256(NSData *data) {
 
 - (NSInteger)numberOfSectionsInTableView:(UITableView *)t { return 4; }
 - (NSInteger)tableView:(UITableView *)t numberOfRowsInSection:(NSInteger)s {
-    return s == 0 ? 2 : (s == 1 ? 1 : (s == 2 ? 5 : 2));
+    return s == 0 ? 2 : (s == 1 ? 1 : (s == 2 ? 5 : 3));
 }
 - (NSString *)tableView:(UITableView *)t titleForHeaderInSection:(NSInteger)s {
     return s == 1 ? @"Bio" : nil;
@@ -2557,7 +2585,8 @@ static NSString *sha256(NSData *data) {
     if (p.section == 2)
         return buttonCell(t, @[@"Create a character", @"My characters", @"Personas", @"Lorebooks",
                                @"View public profile"][p.row]);
-    if (p.section == 3) return buttonCell(t, p.row ? @"Change token" : @"Check for updates");
+    if (p.section == 3) return buttonCell(t, p.row == 0 ? @"Check for updates"
+                                        : p.row == 1 ? @"Change token" : [self cacheLabel]);
     UITableViewCell *cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:nil];
     cell.selectionStyle = UITableViewCellSelectionStyleNone;
     if (p.section == 1) {
@@ -2583,6 +2612,8 @@ static NSString *sha256(NSData *data) {
         [self.navigationController pushViewController:vc animated:YES];
     } else if (p.row == 0) {
         [self checkUpdate];
+    } else if (p.row == 2) {
+        [self clearCache];
     } else {
         __weak MeVC *me = self;
         askToken(self, ^{ [me load]; });
