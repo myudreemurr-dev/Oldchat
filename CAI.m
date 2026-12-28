@@ -6,6 +6,26 @@
 #define AGENT @"OldChat/0.1"
 #define IDLE_SECONDS 60
 
+/* one WebSocket connection; closed when released */
+@interface Link : NSObject {
+@public
+    CFReadStreamRef in;
+    CFWriteStreamRef out;
+    NSMutableData *buf;
+    NSString *token;
+}
+@end
+@implementation Link
+- (id)init {
+    if ((self = [super init])) buf = [NSMutableData data];
+    return self;
+}
+- (void)dealloc {
+    if (in) { CFReadStreamClose(in); CFRelease(in); }
+    if (out) { CFWriteStreamClose(out); CFRelease(out); }
+}
+@end
+
 @implementation CAI
 
 /* The token lives in the Keychain, encrypted by iOS. The preferences are only
@@ -187,12 +207,12 @@ static BOOL writeAll(CFWriteStreamRef out, const uint8_t *p, size_t len) {
 }
 
 /* Appends incoming data to buf; NO on disconnect or long silence. */
-static BOOL readMore(CFReadStreamRef in, NSMutableData *buf) {
-    NSDate *limit = [NSDate dateWithTimeIntervalSinceNow:IDLE_SECONDS];
+static BOOL readMore(CFReadStreamRef in, NSMutableData *buf, NSTimeInterval wait) {
+    NSDate *limit = [NSDate dateWithTimeIntervalSinceNow:wait];
     while ([limit timeIntervalSinceNow] > 0) {
         CFStreamStatus st = CFReadStreamGetStatus(in);
         if (st == kCFStreamStatusError || st == kCFStreamStatusClosed || st == kCFStreamStatusAtEnd) return NO;
-        if (!CFReadStreamHasBytesAvailable(in)) { [NSThread sleepForTimeInterval:0.05]; continue; }
+        if (!CFReadStreamHasBytesAvailable(in)) { [NSThread sleepForTimeInterval:0.02]; continue; }
         uint8_t tmp[4096];
         CFIndex n = CFReadStreamRead(in, tmp, sizeof tmp);
         if (n <= 0) return NO;
@@ -210,72 +230,126 @@ static BOOL sendFrame(CFWriteStreamRef out, int opcode, NSData *payload) {
     return writeAll(out, frame.bytes, n);
 }
 
+/* The chat socket is kept open: connecting and its TLS handshake are slow on a 4s. */
+static Link *shared;     /* guarded by sharedLock() */
+static NSLock *sharedLock(void) {
+    static NSLock *lock;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ lock = [[NSLock alloc] init]; });
+    return lock;
+}
+
+/* A new connection, upgraded to a WebSocket; nil on failure. */
+static Link *openLink(NSString *token) {
+    Link *link = [[Link alloc] init];
+    CFStreamCreatePairWithSocketToHost(NULL, CFSTR("neo.character.ai"), 443, &link->in, &link->out);
+    CFReadStreamSetProperty(link->in, kCFStreamPropertySocketSecurityLevel, kCFStreamSocketSecurityLevelNegotiatedSSL);
+    CFWriteStreamSetProperty(link->out, kCFStreamPropertySocketSecurityLevel, kCFStreamSocketSecurityLevelNegotiatedSSL);
+    if (!CFReadStreamOpen(link->in) || !CFWriteStreamOpen(link->out)) return nil;
+    NSString *hello = [NSString stringWithFormat:
+        @"GET /ws/ HTTP/1.1\r\nHost: neo.character.ai\r\nUpgrade: websocket\r\n"
+        @"Connection: Upgrade\r\nSec-WebSocket-Key: dmlldXhjaGF0LWNsZS0xNg==\r\n"
+        @"Sec-WebSocket-Version: 13\r\nOrigin: https://neo.character.ai\r\nUser-Agent: %@\r\n"
+        @"Cookie: HTTP_AUTHORIZATION=\"Token %@\"\r\n\r\n", AGENT, token];
+    NSData *h = [hello dataUsingEncoding:NSUTF8StringEncoding];
+    NSData *end = [NSData dataWithBytes:"\r\n\r\n" length:4];
+    NSRange r = NSMakeRange(NSNotFound, 0);
+    if (!writeAll(link->out, h.bytes, h.length)) return nil;
+    while (r.location == NSNotFound && link->buf.length < 65536 && readMore(link->in, link->buf, IDLE_SECONDS))
+        r = [link->buf rangeOfData:end options:0 range:NSMakeRange(0, link->buf.length)];
+    if (r.location == NSNotFound || link->buf.length <= 12 || memcmp(link->buf.bytes, "HTTP/1.1 101", 12) != 0)
+        return nil;
+    [link->buf replaceBytesInRange:NSMakeRange(0, NSMaxRange(r)) withBytes:NULL length:0];
+    link->token = [token copy];
+    return link;
+}
+
+/* The next frame: its opcode, or -1 when the connection is gone or silent too long. */
+static int nextFrame(Link *link, NSData **payload, int *fin, NSTimeInterval wait) {
+    for (;;) {
+        int op = 0;
+        size_t off = 0, len = 0;
+        long used = ws_parse(link->buf.bytes, link->buf.length, fin, &op, &off, &len);
+        if (used < 0) return -1;
+        if (used == 0) {
+            if (!readMore(link->in, link->buf, wait)) return -1;
+            continue;
+        }
+        *payload = [link->buf subdataWithRange:NSMakeRange(off, len)];
+        [link->buf replaceBytesInRange:NSMakeRange(0, (NSUInteger)used) withBytes:NULL length:0];
+        return op;
+    }
+}
+
+/* Is a kept connection still working? Also throws away whatever an earlier
+   command left unread, so it cannot be mistaken for the next answer. */
+static BOOL alive(Link *link, NSString *token) {
+    if (!link || ![link->token isEqualToString:token]) return NO;
+    if (!sendFrame(link->out, 9, [NSData dataWithBytes:"o" length:1])) return NO;
+    NSDate *limit = [NSDate dateWithTimeIntervalSinceNow:3];
+    while ([limit timeIntervalSinceNow] > 0) {
+        @autoreleasepool {
+            NSData *payload = nil;
+            int fin = 0, op = nextFrame(link, &payload, &fin, 3);
+            if (op == 10) return YES; /* pong */
+            if (op < 0 || op == 8) return NO;
+            if (op == 9) sendFrame(link->out, 10, payload);
+        }
+    }
+    return NO;
+}
+
+/* Opens the connection ahead of time, so the first message leaves sooner. Blocking. */
++ (void)warm {
+    NSString *token = [self token];
+    if (!token.length || ![sharedLock() tryLock]) return;
+    if (!alive(shared, token)) shared = openLink(token);
+    [sharedLock() unlock];
+}
+
 + (BOOL)command:(NSDictionary *)command error:(NSString **)error
         handler:(BOOL (^)(NSDictionary *))handler {
-    CFReadStreamRef in = NULL;
-    CFWriteStreamRef out = NULL;
-    CFStreamCreatePairWithSocketToHost(NULL, CFSTR("neo.character.ai"), 443, &in, &out);
-    CFReadStreamSetProperty(in, kCFStreamPropertySocketSecurityLevel, kCFStreamSocketSecurityLevelNegotiatedSSL);
-    CFWriteStreamSetProperty(out, kCFStreamPropertySocketSecurityLevel, kCFStreamSocketSecurityLevelNegotiatedSSL);
+    NSString *token = [self token] ?: @"";
+    /* busy with another reply for long: this command gets its own connection */
+    BOOL mine = [sharedLock() lockBeforeDate:[NSDate dateWithTimeIntervalSinceNow:4]];
+    Link *link = mine && alive(shared, token) ? shared : openLink(token);
     BOOL ok = NO;
     *error = @"Could not connect to the chat.";
-    if (CFReadStreamOpen(in) && CFWriteStreamOpen(out)) {
-        NSString *hello = [NSString stringWithFormat:
-            @"GET /ws/ HTTP/1.1\r\nHost: neo.character.ai\r\nUpgrade: websocket\r\n"
-            @"Connection: Upgrade\r\nSec-WebSocket-Key: dmlldXhjaGF0LWNsZS0xNg==\r\n"
-            @"Sec-WebSocket-Version: 13\r\nOrigin: https://neo.character.ai\r\nUser-Agent: %@\r\n"
-            @"Cookie: HTTP_AUTHORIZATION=\"Token %@\"\r\n\r\n", AGENT, [self token]];
-        NSData *h = [hello dataUsingEncoding:NSUTF8StringEncoding];
-        NSMutableData *buf = [NSMutableData data];
-        NSData *end = [NSData dataWithBytes:"\r\n\r\n" length:4];
-        NSRange r = NSMakeRange(NSNotFound, 0);
-        if (writeAll(out, h.bytes, h.length)) {
-            while (r.location == NSNotFound && buf.length < 65536 && readMore(in, buf))
-                r = [buf rangeOfData:end options:0 range:NSMakeRange(0, buf.length)];
-        }
-        if (r.location != NSNotFound && buf.length > 12 &&
-            [[buf subdataWithRange:NSMakeRange(0, 12)] isEqualToData:[NSData dataWithBytes:"HTTP/1.1 101" length:12]]) {
-            [buf replaceBytesInRange:NSMakeRange(0, NSMaxRange(r)) withBytes:NULL length:0];
-            NSData *json = [NSJSONSerialization dataWithJSONObject:command options:0 error:NULL];
-            NSMutableData *message = [NSMutableData data];
-            BOOL done = !sendFrame(out, 1, json);
-            *error = @"The connection dropped before the answer ended.";
-            while (!done) {
-                @autoreleasepool {
-                    int fin = 0, op = 0;
-                    size_t off = 0, len = 0;
-                    long used = ws_parse(buf.bytes, buf.length, &fin, &op, &off, &len);
-                    if (used < 0) break;
-                    if (used == 0) { if (!readMore(in, buf)) break; continue; }
-                    NSData *payload = [buf subdataWithRange:NSMakeRange(off, len)];
-                    [buf replaceBytesInRange:NSMakeRange(0, (NSUInteger)used) withBytes:NULL length:0];
-                    if (op == 8) break;                              /* close */
-                    if (op == 9) { sendFrame(out, 10, payload); continue; } /* ping */
-                    if (op > 2) continue;
-                    [message appendData:payload];
-                    if (!fin) continue;
-                    NSDictionary *reply = [NSJSONSerialization JSONObjectWithData:message options:0 error:NULL];
-                    [message setLength:0];
-                    if (![reply isKindOfClass:[NSDictionary class]]) continue;
-                    NSString *name = reply[@"command"];
-                    if ([name isEqual:@"neo_error"]) {
-                        *error = [NSString stringWithFormat:@"Character.AI: %@", reply[@"comment"]];
-                        break;
-                    }
-                    if ([name isEqual:@"filter_user_input_self_harm"]) {
-                        *error = @"Message blocked by the safety filter. If you are struggling, "
-                                 @"please talk to someone: 988 in the US, 3114 in France.";
-                        break;
-                    }
-                    if (handler(reply)) { ok = done = YES; }
+    if (link) {
+        NSData *json = [NSJSONSerialization dataWithJSONObject:command options:0 error:NULL];
+        NSMutableData *message = [NSMutableData data];
+        BOOL done = !sendFrame(link->out, 1, json);
+        *error = @"The connection dropped before the answer ended.";
+        while (!done) {
+            @autoreleasepool {
+                NSData *payload = nil;
+                int fin = 0, op = nextFrame(link, &payload, &fin, IDLE_SECONDS);
+                if (op < 0 || op == 8) break;                              /* gone or closed */
+                if (op == 9) { sendFrame(link->out, 10, payload); continue; } /* ping */
+                if (op > 2) continue;
+                [message appendData:payload];
+                if (!fin) continue;
+                NSDictionary *reply = [NSJSONSerialization JSONObjectWithData:message options:0 error:NULL];
+                [message setLength:0];
+                if (![reply isKindOfClass:[NSDictionary class]]) continue;
+                NSString *name = reply[@"command"];
+                if ([name isEqual:@"neo_error"]) {
+                    *error = [NSString stringWithFormat:@"Character.AI: %@", reply[@"comment"]];
+                    break;
                 }
+                if ([name isEqual:@"filter_user_input_self_harm"]) {
+                    *error = @"Message blocked by the safety filter. If you are struggling, "
+                             @"please talk to someone: 988 in the US, 3114 in France.";
+                    break;
+                }
+                if (handler(reply)) { ok = done = YES; }
             }
         }
     }
-    CFReadStreamClose(in);
-    CFWriteStreamClose(out);
-    CFRelease(in);
-    CFRelease(out);
+    if (mine) {
+        shared = ok ? link : nil; /* after any failure, start afresh */
+        [sharedLock() unlock];
+    }
     return ok;
 }
 @end

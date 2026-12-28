@@ -13,6 +13,8 @@
 /* Any method (PUT, PATCH...). An empty 2xx answer to a non-GET gives @{}. */
 + (id)send:(NSString *)method url:(NSString *)url body:(NSDictionary *)body token:(NSString *)token
      error:(NSString **)error;
+/* Connects the WebSocket ahead of time. Blocking. */
++ (void)warm;
 /* Sends a WebSocket command; the handler returns YES when done. */
 + (BOOL)command:(NSDictionary *)command error:(NSString **)error
         handler:(BOOL (^)(NSDictionary *reply))handler;

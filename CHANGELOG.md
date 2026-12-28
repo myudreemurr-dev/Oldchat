@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.25
+- Faster sending: the chat connection is opened ahead and reused
+- Discover loads its two lists at the same time
+- Lighter scrolling
+
 ## 0.24
 - Clear cache button in the Me tab
 - A picture shown several times is downloaded only once

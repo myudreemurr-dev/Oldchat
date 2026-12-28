@@ -1238,6 +1238,7 @@ static void showLorebooks(UIViewController *from, NSString *chat) {
         if (typed(m, [NSDictionary class])) [self.messages addObject:[m mutableCopy]];
     [self.table reloadData];
     [self load];
+    BG(^{ [CAI warm]; });
     [self findLorebook];
 }
 
@@ -1976,13 +1977,18 @@ static NSString *chatsFile(void) {
         NSString *error = nil;
         NSString *token = [CAI token];
         NSMutableArray *found = [NSMutableArray array];
-        NSArray *sources = @[@[@"Featured", @"https://plus.character.ai/chat/characters/featured_v2/"]];
-        for (NSArray *source in sources) {
-            NSArray *list = typed([CAI get:source[1] token:token error:&error][@"characters"], [NSArray class]);
-            if (list.count) [found addObject:@[source[0], list]];
-        }
+        /* the two requests run side by side */
+        __block NSArray *featured = nil;
+        dispatch_group_t group = dispatch_group_create();
+        dispatch_group_async(group, dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
+            NSString *ignored = nil;
+            featured = typed([CAI get:@"https://plus.character.ai/chat/characters/featured_v2/"
+                                token:token error:&ignored][@"characters"], [NSArray class]);
+        });
         NSDictionary *j = [CAI get:@"https://plus.character.ai/chat/curated_categories/characters/"
                                       token:token error:&error];
+        dispatch_group_wait(group, DISPATCH_TIME_FOREVER);
+        if (featured.count) [found addObject:@[@"Featured", featured]];
         NSDictionary *categories = typed(j[@"characters_by_curated_category"], [NSDictionary class]);
         for (NSString *name in [[categories allKeys] sortedArrayUsingSelector:@selector(compare:)]) {
             NSArray *list = typed(categories[name], [NSArray class]);

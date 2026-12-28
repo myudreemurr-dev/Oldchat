@@ -181,6 +181,11 @@ static BOOL hasGlyph(CTFontRef font, const unichar *chars, CFIndex n) {
 + (UIImage *)buttonImage:(BOOL)pressed { return button(pressed, NO); }
 
 + (UIImage *)bubble:(BOOL)mine {
+    static UIImage *made[2]; /* drawn once: cells ask for it while scrolling */
+    if (!made[mine]) made[mine] = [self drawBubble:mine];
+    return made[mine];
+}
++ (UIImage *)drawBubble:(BOOL)mine {
     UIImage *image = draw(CGSizeMake(44, 32), ^(CGContextRef c) {
         CGRect body = CGRectMake(mine ? 1 : 7, 1, 36, 29);
         UIBezierPath *p = [UIBezierPath bezierPathWithRoundedRect:body cornerRadius:14];
@@ -208,13 +213,15 @@ static BOOL hasGlyph(CTFontRef font, const unichar *chars, CFIndex n) {
 }
 
 + (UIImage *)avatarPlaceholder {
-    return draw(CGSizeMake(44, 44), ^(CGContextRef c) {
+    static UIImage *made;
+    if (!made) made = draw(CGSizeMake(44, 44), ^(CGContextRef c) {
         [[UIBezierPath bezierPathWithRoundedRect:CGRectMake(0, 0, 44, 44) cornerRadius:7] addClip];
         gloss(c, CGRectMake(0, 0, 44, 44), rgb(190,198,210), rgb(160,170,186), rgb(146,157,175), rgb(130,142,162));
         [[UIColor whiteColor] setFill];
         [[UIBezierPath bezierPathWithOvalInRect:CGRectMake(14, 8, 16, 18)] fill];
         [[UIBezierPath bezierPathWithOvalInRect:CGRectMake(6, 28, 32, 30)] fill];
     });
+    return made;
 }
 
 + (UIImage *)picture:(NSString *)file {
