@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.1
+- All your recent chats: more load when you reach the bottom of the list, and the search covers them all
+- Recent chats now include the ones the website shows with restricted content
+
 ## 1.0
 - First 1.0 release: same features as 0.26
 

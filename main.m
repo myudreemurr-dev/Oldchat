@@ -1955,7 +1955,24 @@ static BOOL isChatVC(UIViewController *vc) { return [vc isKindOfClass:[ChatVC cl
 @property (nonatomic, strong) NSArray *chats;
 @property (nonatomic, copy) NSString *removing; /* character id */
 @property (nonatomic, copy) NSString *query;
+@property (nonatomic, copy) NSString *next; /* cursor of the following page, empty at the end */
+@property (nonatomic) BOOL more;    /* a following page is on its way */
+@property (nonatomic) BOOL paged;   /* pages beyond the first were added */
 @end
+
+/* a then those of b that a does not have */
+static NSArray *joinChats(NSArray *a, NSArray *b) {
+    NSMutableArray *all = [NSMutableArray arrayWithArray:a];
+    NSMutableSet *ids = [NSMutableSet set];
+    for (NSDictionary *chat in a) [ids addObject:str(chat[@"chat_id"])];
+    for (NSDictionary *chat in b) {
+        if (![typed(chat, [NSDictionary class]) count] || [ids containsObject:str(chat[@"chat_id"])]) continue;
+        [ids addObject:str(chat[@"chat_id"])];
+        [all addObject:chat];
+    }
+    return all;
+}
+static NSString *const recentURL = @"https://neo.character.ai/chats/recent/?include_restricted=true";
 
 @implementation ChatsVC
 static NSString *chatsFile(void) {
@@ -1967,7 +1984,7 @@ static NSString *chatsFile(void) {
     self.title = @"Chats";
     self.tableView.rowHeight = 60;
     self.refreshControl = [[UIRefreshControl alloc] init];
-    [self.refreshControl addTarget:self action:@selector(load) forControlEvents:UIControlEventValueChanged];
+    [self.refreshControl addTarget:self action:@selector(reload) forControlEvents:UIControlEventValueChanged];
     UISearchBar *search = [[UISearchBar alloc] initWithFrame:CGRectMake(0, 0, self.view.bounds.size.width, 44)];
     search.placeholder = @"Search your chats";
     search.tintColor = [UIColor colorWithRed:0.55 green:0.62 blue:0.71 alpha:1];
@@ -1990,23 +2007,84 @@ static NSString *chatsFile(void) {
 
 - (void)askToken {
     __weak ChatsVC *me = self;
-    askToken(self, ^{ me.chats = nil; [me.tableView reloadData]; });
+    askToken(self, ^{ me.chats = nil; me.next = nil; me.paged = NO; [me.tableView reloadData]; });
 }
+
+- (void)keep {
+    NSData *data = self.chats ? [NSJSONSerialization dataWithJSONObject:
+        @{@"account": str([CAI accountID]), @"chats": self.chats} options:0 error:NULL] : nil;
+    [data writeToFile:chatsFile() atomically:YES];
+}
+/* pulled down: start over from the first page */
+- (void)reload { self.paged = NO; [self load]; }
 
 - (void)load {
     BG(^{
         NSString *error = nil;
-        NSDictionary *j = [CAI get:@"https://neo.character.ai/chats/recent/" token:[CAI token] error:&error];
+        NSDictionary *j = [CAI get:recentURL token:[CAI token] error:&error];
         UI(^{
             [self.refreshControl endRefreshing];
             if (!j) { alert(error); return; }
-            self.chats = typed(j[@"chats"], [NSArray class]);
-            NSData *keep = self.chats ? [NSJSONSerialization dataWithJSONObject:
-                @{@"account": str([CAI accountID]), @"chats": self.chats} options:0 error:NULL] : nil;
-            [keep writeToFile:chatsFile() atomically:YES];
+            NSArray *fresh = typed(j[@"chats"], [NSArray class]);
+            if (self.paged) {
+                self.chats = joinChats(fresh, self.chats); /* keep the older pages and their cursor */
+            } else {
+                self.chats = fresh;
+                self.next = str(typed(j[@"meta"], [NSDictionary class])[@"next_token"]);
+            }
+            [self keep];
             [self.tableView reloadData];
+            [self footer];
+            if (self.query.length) [self loadMore];
         });
     });
+}
+
+- (void)footer {
+    if (!self.more) { self.tableView.tableFooterView = nil; return; }
+    UILabel *label = [[UILabel alloc] initWithFrame:CGRectMake(0, 0, self.view.bounds.size.width, 36)];
+    label.textAlignment = NSTextAlignmentCenter;
+    label.font = [UIFont systemFontOfSize:12];
+    label.textColor = [Skin dark] ? [Skin faded] : [UIColor darkGrayColor];
+    label.backgroundColor = [UIColor clearColor];
+    label.text = @"Loading more chats\u2026";
+    self.tableView.tableFooterView = label;
+}
+
+/* the following page, asked for at the bottom of the list */
+- (void)loadMore {
+    NSString *cursor = self.next;
+    if (self.more || !cursor.length || ![CAI token]) return;
+    self.more = YES;
+    [self footer];
+    BG(^{
+        NSString *error = nil;
+        NSString *url = [recentURL stringByAppendingFormat:@"&next_token=%@", escape(cursor)];
+        NSDictionary *j = [CAI get:url token:[CAI token] error:&error];
+        UI(^{
+            self.more = NO;
+            [self footer];
+            if (![cursor isEqual:self.next]) return; /* the list was reloaded meanwhile */
+            if (!j) { alert(error); return; }
+            NSArray *older = typed(j[@"chats"], [NSArray class]);
+            NSString *after = str(typed(j[@"meta"], [NSDictionary class])[@"next_token"]);
+            /* the first page again would mean the cursor was ignored: stop there */
+            BOOL again = older.count && self.chats.count &&
+                [str(typed(older[0], [NSDictionary class])[@"chat_id"]) isEqual:str(self.chats[0][@"chat_id"])];
+            self.next = (again || !older.count || [after isEqual:cursor]) ? @"" : after;
+            NSUInteger before = self.chats.count;
+            self.chats = joinChats(self.chats, older);
+            self.paged = YES;
+            [self keep];
+            [self.tableView reloadData];
+            /* searching wants everything; so does a page that added nothing */
+            if (self.query.length || self.chats.count == before) [self loadMore];
+        });
+    });
+}
+- (void)tableView:(UITableView *)t willDisplayCell:(UITableViewCell *)cell forRowAtIndexPath:(NSIndexPath *)p {
+    [super tableView:t willDisplayCell:cell forRowAtIndexPath:p];
+    if (!self.query.length && p.row + 6 >= (NSInteger)self.chats.count) [self loadMore];
 }
 
 /* the chats matching the search: by name or last message */
@@ -2025,6 +2103,7 @@ static NSString *chatsFile(void) {
 - (void)searchBar:(UISearchBar *)bar textDidChange:(NSString *)text {
     self.query = trim(text);
     [self.tableView reloadData];
+    if (self.query.length) [self loadMore]; /* search every chat, not only the loaded ones */
 }
 - (void)searchBarTextDidBeginEditing:(UISearchBar *)bar { [bar setShowsCancelButton:YES animated:YES]; }
 - (void)searchBarSearchButtonClicked:(UISearchBar *)bar { [bar resignFirstResponder]; }

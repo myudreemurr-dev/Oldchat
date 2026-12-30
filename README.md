@@ -21,7 +21,7 @@ A jailbreak is required. Reports are welcome in the
 ## What is supported
 
 **Chatting**
-- Recent chats, with the last list shown right away at launch, and a search field
+- All your recent chats (more load as you scroll down), with the last list shown right away at launch, and a search field
 - Chats open at once with their last messages, then refresh
 - Older messages load when you scroll to the top
 - Multiline messages: Return adds a line, the Send button sends
